@@ -6,21 +6,22 @@
 #   ai-box setup [--check]      # 安装向导:逐步检查并完成安装和配置(--check 只检查)
 #   —— 长期容器(默认;基于 container machine,宿主 Home 读写挂载,系统盘长期保留)——
 #   ai-box [/path]              # 创建/启动并进入长期容器,工作目录为指定目录(默认当前目录)
-#   ai-box cc [/path]           # 进入长期容器并直接启动 claude(cc 也可写作 claude)
-#   ai-box codex [/path]        # 进入长期容器并直接启动 codex
+#   ai-box cc [/path] [-- 参数...]     # 进入长期容器并直接启动 claude(cc 也可写作 claude),
+#                                      # -- 之后的参数原样交给 claude
+#   ai-box codex [/path] [-- 参数...]  # 进入长期容器并直接启动 codex
 #   ai-box start | restart      # 创建/启动或重启长期容器并刷新代理,不进入 shell
-#   ai-box exec <cmd...>        # 在长期容器内以普通用户执行命令
+#   ai-box exec [-C 目录] <cmd...>  # 在长期容器内以普通用户执行命令,工作目录为当前目录(或 -C 指定)
 #   ai-box update [cc|codex]    # 检查长期容器内 CLI 新版,确认后更新(装好并实测通过才替换)
 #   ai-box rollback cc|codex    # 换回更新前的上一版(再执行一次即换回)
 #   ai-box version [cc|codex]   # 显示长期容器内实际 CLI 版本
 #   ai-box set memory=8G cpus=4 # 调整资源(重启后生效)
 #   ai-box stop | logs [-f]     # 停止(保留系统盘) / 查看日志
 #   ai-box delete               # 删除长期容器及系统盘(二次确认;也可写作 rm)
-#   ai-box migrate              # 把旧版的登录状态和配置迁移到 ~/.aibox(首次启动时也会自动检查)
+#   ai-box migrate [--from 旧程序目录]  # 把旧版的登录状态和配置迁移到 ~/.aibox(首次启动时也会自动检查)
 #   ai-box build [--no-cache]   # 构建基础镜像和长期容器镜像
 #   —— 临时容器(aibox tmp;用完即删,只挂载指定项目)——
 #   ai-box tmp [/path]          # 挂载目录(默认当前)进临时容器,进 shell
-#   ai-box tmp cc|codex [/path] # 进临时容器并直接启动 claude / codex
+#   ai-box tmp cc|codex [/path] [-- 参数...]  # 进临时容器并直接启动 claude / codex
 #   ai-box tmp list [-a]        # 列运行中的临时容器(带编号;-a 含已停止;也可写作 ls)
 #   ai-box tmp enter [编号|项目名|容器名]  # 进入运行中的临时容器
 #   ai-box tmp stop <编号|项目名|容器名>   # 停止一个;aibox tmp stop --all 停全部(需确认)
@@ -48,12 +49,16 @@
 #   AIBOX_ENV_VARS 传入容器的自定义 NAME=value 数组
 #   AIBOX_MEMORY / AIBOX_CPUS  容器内存 / CPU;留空=8192M / container 默认。
 #                 临时容器每次启动时使用,长期容器只在首次创建时使用,之后用 aibox set 调整
+#   AIBOX_DEV_IDLE_STOP     长期容器空闲多少分钟后自动停止;留空/0=关闭,on=30
+#   AIBOX_DEV_IDLE_IGNORE   判断空闲时不算数的后台程序(命令行通配模式数组)
+#   AIBOX_DEV_USER_SERVICES on=长期容器开机时启动 systemd 用户实例(实验性)
+#   AIBOX_CACHE_TRIM_THRESHOLD  长期容器 virtiofs 缓存释放阈值;留空=按宿主 kern.maxfiles 自动取值
 #   (旧的 FIXED_SOCKS_* 环境变量仍作 socks5 代理兜底,兼容老配置)
 # 进容器后直接敲 `claude` 或 `codex`。
 set -euo pipefail
 
 # aibox 自身的版本。发版时与 CHANGELOG.md 的条目和 git tag(v<版本>)保持一致。
-AIBOX_VERSION="0.4.3"
+AIBOX_VERSION="0.4.4"
 
 IMAGE="ai-sandbox:latest"
 DEV_IMAGE="ai-sandbox-dev:latest"
@@ -256,11 +261,16 @@ aibox —— apple/container 沙箱里的 Claude Code / Codex,可按需配置上
 
 长期容器(默认;宿主 Home 读写挂载,装的软件和系统配置长期保留):
   aibox [/path]                创建/启动并进入长期容器,工作目录为指定目录(默认当前目录)
-  aibox cc [/path]             进入长期容器并直接启动 claude(cc 也可写作 claude)
-  aibox codex [/path]          进入长期容器并直接启动 codex
+  aibox cc [/path] [-- 参数...]
+                               进入长期容器并直接启动 claude(cc 也可写作 claude);
+                               -- 之后的参数原样交给 claude,如 aibox cc -- --resume
+  aibox codex [/path] [-- 参数...]
+                               进入长期容器并直接启动 codex
   aibox start                  创建/启动并刷新代理,不进入 shell
   aibox restart                重启并刷新代理服务
-  aibox exec <cmd...>          以普通用户在长期容器内执行命令
+  aibox exec [-C 目录] <cmd...>
+                               以普通用户在长期容器内执行命令,跑完即返回并带回退出码;
+                               工作目录为当前目录(须在 Home 内)或 -C 指定的目录
   aibox update [cc|codex]      检查长期容器内 CLI 新版,确认后更新(不带参两个都查;
                                新版装好并实测能运行才替换,失败时原版本不动)
   aibox rollback cc|codex      换回更新前的上一版(再执行一次即换回)
@@ -270,12 +280,15 @@ aibox —— apple/container 沙箱里的 Claude Code / Codex,可按需配置上
   aibox logs [-f]              查看日志
   aibox delete                 删除长期容器及系统盘(二次确认;也可写作 rm)
   aibox migrate                把旧版的登录状态和配置迁移到 ~/.aibox(首次启动时也会自动检查)
+  aibox migrate --from <目录>  从指定的旧程序目录复制 creds/、aibox.conf 等(不改动源目录)
   aibox build [--no-cache]     构建基础镜像和长期容器镜像
 
 临时容器(用完即删,只挂载指定项目):
   aibox tmp [/path]            进临时容器 shell(默认挂载当前目录)
-  aibox tmp cc [/path]         进临时容器并直接启动 claude
-  aibox tmp codex [/path]      进临时容器并直接启动 codex
+  aibox tmp cc [/path] [-- 参数...]
+                               进临时容器并直接启动 claude(-- 之后的参数交给 claude)
+  aibox tmp codex [/path] [-- 参数...]
+                               进临时容器并直接启动 codex
   aibox tmp list [-a]          列运行中的临时容器(带编号;-a 含已停止;也可写作 ls)
   aibox tmp enter [编号|项目名|容器名]  进入运行中的临时容器(不带参则交互选编号)
   aibox tmp stop <编号|项目名|容器名>   停止一个;aibox tmp stop --all 停全部(需确认)
@@ -309,6 +322,7 @@ aibox —— apple/container 沙箱里的 Claude Code / Codex,可按需配置上
   · Tab 补全:在 ~/.zshrc 或 ~/.bashrc 里 source "$AIBOX_STABLE_DIR/ai-box-completion.sh"
   · 代理/时区/语言/资源/自定义环境变量在 "$AIBOX_CONF" 配(aibox setup 可交互生成)。
     资源(AIBOX_MEMORY / AIBOX_CPUS)对长期容器只在首次创建时生效,之后用 aibox set 调整。
+  · 长期容器可在 aibox.conf 里设 AIBOX_DEV_IDLE_STOP,空闲一段时间后自动停止,下次使用时自动拉起。
 HELP
 }
 if [[ "${1:-}" == "help" || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -915,7 +929,10 @@ aibox_migrate_legacy() {
     mkdir -p "$AIBOX_STATE_DIR"
     chmod 700 "$AIBOX_STATE_DIR" 2>/dev/null || true
     if [[ -f "$AIBOX_MIGRATED_MARK" ]]; then
-        [[ -z "$explicit" ]] || echo "==> 已经迁移过($(cat "$AIBOX_MIGRATED_MARK")),无需再做。"
+        if [[ -n "$explicit" ]]; then
+            echo "==> 已经迁移过($(cat "$AIBOX_MIGRATED_MARK")),无需再做。"
+            echo "    旧版装在别的目录时,可以用 aibox migrate --from <旧程序目录> 从那里复制。"
+        fi
         return 0
     fi
 
@@ -947,7 +964,10 @@ aibox_migrate_legacy() {
 
     if [[ -z "$t_has$m_has" ]]; then
         aibox_mark_migrated "none"
-        [[ -z "$explicit" ]] || echo "==> 没有发现旧版数据,无需迁移。"
+        if [[ -n "$explicit" ]]; then
+            echo "==> 没有发现旧版数据,无需迁移。"
+            echo "    旧版装在别的目录时,可以用 aibox migrate --from <旧程序目录> 从那里复制。"
+        fi
         return 0
     fi
 
@@ -1028,17 +1048,100 @@ aibox_migrate_legacy() {
     echo "==> 迁移完成。旧数据的备份确认无误后可以自行删除。"
 }
 
+# aibox migrate --from <旧程序目录>:程序换了位置(改用 brew、重新克隆到别处)时,自动迁移只看
+# 当前程序目录,找不到旧数据。这里从指定目录复制 creds/{claude,codex}、aibox.conf、third_party/gost,
+# 与自动迁移、旧布局搬迁处理的对象一致。只复制、不移动,源目录原样保留,可以留作回滚。
+# ~/.aibox 里已有的 Claude / Codex 状态先挪到 .before-migrate-<时间>;已有的 aibox.conf 不覆盖,
+# 旧配置另存在旁边;已有的 gost 不替换。显式执行,所以不看 .migrated 标记,完成后更新它。
+aibox_migrate_from() {
+    local src name dst stamp found="" conf_note=""
+    if ! src="$(cd -P "$1" >/dev/null 2>&1 && pwd)"; then
+        echo "错误: 目录不存在: $1" >&2
+        return 1
+    fi
+    if [[ "$src" == "$(cd -P "$AIBOX_STATE_DIR" >/dev/null 2>&1 && pwd)" ]]; then
+        echo "错误: $src 就是 ~/.aibox 本身;--from 要指定旧版 aibox 的程序目录(含 ai-box 的那个目录)。" >&2
+        return 1
+    fi
+    for name in claude codex; do
+        aibox_dir_has_content "$src/creds/$name" && found="${found:+${found}、}creds/$name"
+    done
+    [[ ! -f "$src/aibox.conf" ]] || found="${found:+${found}、}aibox.conf"
+    [[ ! -f "$src/third_party/gost" ]] || found="${found:+${found}、}third_party/gost"
+    if [[ -z "$found" ]]; then
+        echo "错误: $src 里没有旧版数据(creds/claude、creds/codex、aibox.conf、third_party/gost 都没有)。" >&2
+        return 1
+    fi
+    echo "==> 从 $src 复制旧版数据到 ${AIBOX_STATE_DIR}:$found"
+    echo "    源目录不会被改动。"
+    # 只检查临时容器:旧版启动的临时容器还在跑时,会继续写源目录里的 creds/
+    if ! aibox_migrate_busy_check ""; then
+        echo "==> 暂不迁移。" >&2
+        return 1
+    fi
+    mkdir -p "$AIBOX_STATE_DIR"
+    chmod 700 "$AIBOX_STATE_DIR" 2>/dev/null || true
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    for name in claude codex; do
+        aibox_dir_has_content "$src/creds/$name" || continue
+        dst="$AIBOX_STATE_DIR/$name"
+        if aibox_dir_has_content "$dst"; then
+            mv "$dst" "$dst.before-migrate-$stamp"
+            echo "    ~/.aibox/$name 里原有的内容已挪到 $dst.before-migrate-$stamp"
+        fi
+        mkdir -p "$dst"
+        aibox_migrate_copy_host "$src/creds/$name" "$dst" || return 1
+        echo "    ${name}: 已复制"
+    done
+    if [[ -f "$src/aibox.conf" ]]; then
+        if [[ "$src/aibox.conf" -ef "$AIBOX_CONF" ]]; then
+            conf_note="就是现在用的这份(软链接),不用复制"
+        elif [[ ! -e "$AIBOX_CONF" ]]; then
+            cp -p "$src/aibox.conf" "$AIBOX_CONF"
+            chmod 600 "$AIBOX_CONF" 2>/dev/null || true
+            conf_note="已复制"
+        elif cmp -s "$src/aibox.conf" "$AIBOX_CONF"; then
+            conf_note="与现有的相同,不用复制"
+        else
+            cp -p "$src/aibox.conf" "$AIBOX_CONF.from-$stamp"
+            chmod 600 "$AIBOX_CONF.from-$stamp" 2>/dev/null || true
+            conf_note="~/.aibox 里已有一份,没有覆盖;旧配置另存为 $AIBOX_CONF.from-$stamp,请按需手动合并"
+        fi
+        echo "    aibox.conf: $conf_note"
+    fi
+    if [[ -f "$src/third_party/gost" ]]; then
+        if [[ -e "$AIBOX_THIRD_PARTY/gost" ]]; then
+            if cmp -s "$src/third_party/gost" "$AIBOX_THIRD_PARTY/gost"; then
+                echo "    third_party/gost: 与现有的相同,不用复制"
+            else
+                echo "    third_party/gost: ~/.aibox 里已有另一份,保留现有的"
+            fi
+        else
+            mkdir -p "$AIBOX_THIRD_PARTY"
+            cp -p "$src/third_party/gost" "$AIBOX_THIRD_PARTY/gost"
+            echo "    third_party/gost: 已复制"
+        fi
+    fi
+    aibox_mark_migrated "from:$src"
+    echo "==> 迁移完成。源目录 $src 原样保留,确认新版可用后可以自行删除。"
+}
+
 AIBOX_DEV_ACTION=""
 AIBOX_DEV_TARGET="all"
 AIBOX_DEV_COMMAND=()
 AIBOX_DEV_LAUNCH=""
 AIBOX_DEV_WORKDIR=""
+# aibox cc / codex / tmp cc / tmp codex 的可选目录和交给 CLI 的参数(见 aibox_parse_launch_args)
+AIBOX_LAUNCH_DIR=""
+AIBOX_LAUNCH_ARGS=()
 
 # 长期容器只挂载宿主 Home(machine 内路径与宿主一致),工作目录必须在 Home 内。
 # 显式给出的目录不在 Home 内时报错并建议改用临时容器;默认的当前目录不在 Home 内时退回 Home。
-# 用法:aibox_dev_workdir <目录或空> <给提示用的子命令或空>
+# strict(aibox exec 用):当前目录不在 Home 内时同样报错,不退回 Home —— 命令换到别的目录
+# 执行,可能误删误改那里的文件。
+# 用法:aibox_dev_workdir <目录或空> <给提示用的子命令或空> [strict]
 aibox_dev_workdir() {
-    local requested="$1" hint="$2" dir home
+    local requested="$1" hint="$2" strict="${3:-}" dir home
     home="$(cd -P "$HOME" >/dev/null 2>&1 && pwd)" || home="$HOME"
     if [[ -n "$requested" ]]; then
         if ! dir="$(cd -P "$requested" >/dev/null 2>&1 && pwd)"; then
@@ -1056,11 +1159,103 @@ aibox_dev_workdir() {
     esac
     if [[ -n "$requested" ]]; then
         echo "错误: 长期容器只挂载了宿主 Home(${home}),$dir 不在其中。" >&2
-        echo "      可以改用临时容器: aibox tmp ${hint:+$hint }$requested" >&2
+        [[ -n "$strict" ]] || echo "      可以改用临时容器: aibox tmp ${hint:+$hint }$requested" >&2
+        return 1
+    fi
+    if [[ -n "$strict" ]]; then
+        echo "错误: 当前目录 $dir 不在宿主 Home(${home})内,长期容器里看不到它。" >&2
+        echo "      aibox exec 不会换到别的目录执行;请先进入 Home 内的目录,或用 aibox exec -C <目录> 指定。" >&2
         return 1
     fi
     echo "==> 当前目录不在宿主 Home 内,长期容器里看不到它,改为进入 ${home}。" >&2
     AIBOX_DEV_WORKDIR="$home"
+}
+
+# cc / codex 之后的参数:[目录] [-- <交给 CLI 的参数...>]。不猜「哪个参数是目录」,
+# 交给 CLI 的参数一律写在 -- 之后。结果放在 AIBOX_LAUNCH_DIR 和数组 AIBOX_LAUNCH_ARGS。
+# 用法:aibox_parse_launch_args <命令前缀,如 "aibox cc"> [参数...];用法错误时返回 2。
+aibox_parse_launch_args() {
+    local prefix="$1"
+    shift
+    AIBOX_LAUNCH_DIR=""
+    AIBOX_LAUNCH_ARGS=()
+    if [[ $# -gt 0 && "$1" != "--" && "$1" != -* ]]; then
+        AIBOX_LAUNCH_DIR="$1"
+        shift
+    fi
+    if [[ $# -gt 0 ]]; then
+        if [[ "$1" != "--" ]]; then
+            echo "用法: $prefix [/path] [-- <参数...>]" >&2
+            echo "      交给 CLI 的参数要写在 -- 之后,例如: $prefix -- --help" >&2
+            return 2
+        fi
+        shift
+        AIBOX_LAUNCH_ARGS=("$@")
+    fi
+    return 0
+}
+
+# ---- 长期容器的可选功能:缓存释放阈值、空闲自动停止、systemd 用户实例 ----
+# 调用前 AIBOX_CACHE_TRIM_THRESHOLD / AIBOX_DEV_IDLE_STOP / AIBOX_DEV_USER_SERVICES 是
+# 环境变量或 aibox.conf 里的原始值;解析结果放在 AIBOX_TRIM_THRESHOLD(及来源 AIBOX_TRIM_SRC)、
+# AIBOX_IDLE_MINUTES(0 = 关闭)、AIBOX_USER_SERVICES(on 或空)。
+# 阈值写错时返回 1(与内存 / CPU 写错一样不启动);另外两项写错只警告并按关闭处理。
+AIBOX_IDLE_DEFAULT_MINUTES=30
+aibox_dev_options() {
+    local maxfiles
+    AIBOX_TRIM_THRESHOLD=""
+    AIBOX_TRIM_SRC=""
+    if [[ -n "${AIBOX_CACHE_TRIM_THRESHOLD:-}" ]]; then
+        if [[ ! "$AIBOX_CACHE_TRIM_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+            echo "错误: AIBOX_CACHE_TRIM_THRESHOLD='$AIBOX_CACHE_TRIM_THRESHOLD' 格式不对,应为正整数(inode 个数),例如 20000。" >&2
+            return 1
+        fi
+        AIBOX_TRIM_THRESHOLD="$AIBOX_CACHE_TRIM_THRESHOLD"
+        AIBOX_TRIM_SRC="手动设置"
+    else
+        # 每个缓存的 inode 在宿主上占一个打开的句柄。取整机上限 kern.maxfiles 的 1/10,限定在
+        # 1 万～5 万:491520 的机器约 4.9 万(与旧版写死的 5 万相当),上限低的机器相应收紧。
+        maxfiles="$(sysctl -n kern.maxfiles 2>/dev/null || true)"
+        if [[ "$maxfiles" =~ ^[0-9]+$ ]]; then
+            AIBOX_TRIM_THRESHOLD=$((maxfiles / 10))
+            (( AIBOX_TRIM_THRESHOLD >= 10000 )) || AIBOX_TRIM_THRESHOLD=10000
+            (( AIBOX_TRIM_THRESHOLD <= 50000 )) || AIBOX_TRIM_THRESHOLD=50000
+            AIBOX_TRIM_SRC="自动,kern.maxfiles=$maxfiles"
+        else
+            AIBOX_TRIM_THRESHOLD=50000
+            AIBOX_TRIM_SRC="自动,读不到 kern.maxfiles"
+        fi
+    fi
+
+    case "${AIBOX_DEV_IDLE_STOP:-}" in
+        ""|0|off) AIBOX_IDLE_MINUTES=0 ;;
+        on)       AIBOX_IDLE_MINUTES="$AIBOX_IDLE_DEFAULT_MINUTES" ;;
+        *)
+            if [[ "$AIBOX_DEV_IDLE_STOP" =~ ^[1-9][0-9]{0,5}$ ]]; then
+                AIBOX_IDLE_MINUTES="$AIBOX_DEV_IDLE_STOP"
+            else
+                echo "警告: AIBOX_DEV_IDLE_STOP='$AIBOX_DEV_IDLE_STOP' 无法识别(应为空、0、on 或分钟数),按关闭处理。" >&2
+                AIBOX_IDLE_MINUTES=0
+            fi
+            ;;
+    esac
+
+    case "${AIBOX_DEV_USER_SERVICES:-}" in
+        ""|off|0) AIBOX_USER_SERVICES="" ;;
+        on)       AIBOX_USER_SERVICES="on" ;;
+        *)
+            echo "警告: AIBOX_DEV_USER_SERVICES='$AIBOX_DEV_USER_SERVICES' 无法识别(应为空或 on),按关闭处理。" >&2
+            AIBOX_USER_SERVICES=""
+            ;;
+    esac
+    return 0
+}
+
+# 最近一次空闲自动停止的记录(长期容器写在 ~/.aibox/machine/idle-stop.log),没有时输出空
+aibox_idle_last_stop() {
+    local log="$AIBOX_MACHINE_STAGE/idle-stop.log"
+    [[ -f "$log" ]] || return 0
+    tail -n 1 "$log" 2>/dev/null || true
 }
 
 if [[ "$AIBOX_MODE" == "dev" ]]; then
@@ -1071,13 +1266,13 @@ if [[ "$AIBOX_MODE" == "dev" ]]; then
             AIBOX_DEV_ACTION="shell"
             ;;
         cc|claude|codex)
-            [[ $# -le 2 ]] || { echo "用法: aibox $dev_action [/path]" >&2; exit 2; }
+            aibox_parse_launch_args "aibox $dev_action" "${@:2}" || exit 2
             if [[ "$dev_action" == "codex" ]]; then
                 AIBOX_DEV_LAUNCH="codex"
             else
                 AIBOX_DEV_LAUNCH="claude"
             fi
-            aibox_dev_workdir "${2:-}" "$dev_action" || exit 1
+            aibox_dev_workdir "$AIBOX_LAUNCH_DIR" "$dev_action" || exit 1
             AIBOX_DEV_ACTION="shell"
             ;;
         start|restart)
@@ -1101,12 +1296,29 @@ if [[ "$AIBOX_MODE" == "dev" ]]; then
             exit 0
             ;;
         exec)
-            if [[ $# -lt 2 ]]; then
-                echo "用法: aibox exec <command> [args...]" >&2
+            # aibox exec [-C <目录>] [--] <command> [args...]
+            # 这里不 shift:后面的代码还会看 $1(例如 status),命令本身可能恰好叫这个名字。
+            dev_exec_dir=""
+            dev_exec_from=2
+            if [[ "${2:-}" == "-C" ]]; then
+                if [[ $# -lt 3 ]]; then
+                    echo "用法: aibox exec [-C <目录>] <command> [args...]" >&2
+                    exit 2
+                fi
+                dev_exec_dir="$3"
+                dev_exec_from=4
+            fi
+            if [[ "${!dev_exec_from:-}" == "--" ]]; then
+                dev_exec_from=$((dev_exec_from + 1))
+            fi
+            if [[ $# -lt $dev_exec_from ]]; then
+                echo "用法: aibox exec [-C <目录>] <command> [args...]" >&2
                 exit 2
             fi
+            aibox_dev_workdir "$dev_exec_dir" "" strict || exit 1
             AIBOX_DEV_ACTION="exec"
-            AIBOX_DEV_COMMAND=("${@:2}")
+            AIBOX_DEV_COMMAND=("${@:$dev_exec_from}")
+            unset dev_exec_dir dev_exec_from
             ;;
         rollback)
             case "${2:-}" in
@@ -1131,7 +1343,11 @@ if [[ "$AIBOX_MODE" == "dev" ]]; then
             # 交给后面两种容器共用的 status
             ;;
         migrate)
-            [[ $# -eq 1 ]] || { echo "用法: aibox migrate" >&2; exit 2; }
+            if [[ $# -eq 3 && "$2" == "--from" ]]; then
+                aibox_migrate_from "$3"
+                exit $?
+            fi
+            [[ $# -eq 1 ]] || { echo "用法: aibox migrate [--from <旧程序目录>]" >&2; exit 2; }
             if ! container ls >/dev/null 2>&1; then
                 echo "错误: container 服务未启动。运行 container system start 后再试。" >&2
                 exit 1
@@ -1488,6 +1704,48 @@ if [[ "${1:-}" == "status" ]]; then
         printf '内存 %s / CPU %s' "${env_memory:-${AIBOX_MEMORY:-8192M}}" "${env_cpus:-${AIBOX_CPUS:-默认}}"
     )"
     echo "  资源配置   : ${status_res}(临时容器每次启动、长期容器首次创建时使用)"
+    # 长期容器的可选功能,同样按「环境变量 > aibox.conf > 默认」解析;值写错时只在这里提示
+    status_dev_opts="$(
+        set +eu
+        env_trim="${AIBOX_CACHE_TRIM_THRESHOLD:-}"; env_idle="${AIBOX_DEV_IDLE_STOP:-}"
+        env_user_services="${AIBOX_DEV_USER_SERVICES:-}"
+        AIBOX_CACHE_TRIM_THRESHOLD=""; AIBOX_DEV_IDLE_STOP=""; AIBOX_DEV_USER_SERVICES=""
+        AIBOX_DEV_IDLE_IGNORE=()
+        # shellcheck disable=SC1090
+        [[ -f "$AIBOX_CONF" ]] && source "$AIBOX_CONF" >/dev/null 2>&1 </dev/null
+        AIBOX_CACHE_TRIM_THRESHOLD="${env_trim:-$AIBOX_CACHE_TRIM_THRESHOLD}"
+        AIBOX_DEV_IDLE_STOP="${env_idle:-$AIBOX_DEV_IDLE_STOP}"
+        AIBOX_DEV_USER_SERVICES="${env_user_services:-$AIBOX_DEV_USER_SERVICES}"
+        if ! aibox_dev_options 2>/dev/null; then
+            printf 'bad\n'
+            exit 0
+        fi
+        # 最后一行是结束标记:$(...) 会去掉结尾的空行,空值放最后时就读不到了
+        printf '%s\n%s\n%s\n%s\n%s\nend\n' "$AIBOX_IDLE_MINUTES" "${#AIBOX_DEV_IDLE_IGNORE[@]}" \
+            "$AIBOX_TRIM_THRESHOLD" "$AIBOX_TRIM_SRC" "$AIBOX_USER_SERVICES"
+    )"
+    if [[ "$status_dev_opts" == "bad" ]]; then
+        echo "  空闲停止   : 无法判断(aibox.conf 的 AIBOX_CACHE_TRIM_THRESHOLD 写错了,长期容器启动时会报错)"
+    else
+        {
+            IFS= read -r status_idle
+            IFS= read -r status_ignore_count
+            IFS= read -r status_trim
+            IFS= read -r status_trim_src
+            IFS= read -r status_user_services
+        } <<< "$status_dev_opts"
+        if [[ "$status_idle" == 0 ]]; then
+            status_idle_line="关闭(aibox.conf 设 AIBOX_DEV_IDLE_STOP 开启)"
+        else
+            status_idle_line="长期容器空闲 ${status_idle} 分钟后自动停止"
+            [[ "$status_ignore_count" == 0 ]] || status_idle_line="$status_idle_line;豁免 ${status_ignore_count} 个后台程序"
+        fi
+        status_last_stop="$(aibox_idle_last_stop)"
+        [[ -z "$status_last_stop" ]] || status_idle_line="$status_idle_line;上次自动停止 ${status_last_stop%% idle *}"
+        echo "  空闲停止   : $status_idle_line"
+        [[ -z "$status_user_services" ]] || echo "  用户服务   : 开启(长期容器开机时启动 systemd 用户实例)"
+        echo "  缓存释放   : 长期容器缓存超过 ${status_trim} 个文件时释放(${status_trim_src})"
+    fi
     echo "  剪贴板贴图 : $(aibox_clip_status_line)"
     echo "  应用控制   : $(aibox_cu_status_line)"
     if [[ "$svc_up" -eq 0 || "$img_ok" -eq 0 ]]; then
@@ -1548,14 +1806,20 @@ aibox_prepare_state
 
 # ---- 临时容器:cc / claude -> 启动 claude;codex -> 启动 codex;不带则只进 shell ----
 LAUNCH=""
+LAUNCH_SUFFIX=""   # 拼在用户参数之后的参数(--add-dir,见下方工作目录的说明)
 if [[ -n "$AIBOX_DEV_ACTION" ]]; then
     HOST_DIR="$HOME"
 else
     case "${1:-}" in
-        cc|claude) LAUNCH="claude"; shift ;;
-        codex)     LAUNCH="codex";  shift ;;
+        cc|claude|codex)
+            if [[ "$1" == "codex" ]]; then LAUNCH="codex"; else LAUNCH="claude"; fi
+            aibox_parse_launch_args "aibox tmp $1" "${@:2}" || exit 2
+            HOST_DIR="${AIBOX_LAUNCH_DIR:-$PWD}"
+            ;;
+        *)
+            HOST_DIR="${1:-$PWD}"
+            ;;
     esac
-    HOST_DIR="${1:-$PWD}"
     HOST_DIR="$(cd "$HOST_DIR" && pwd)"
 fi
 
@@ -1580,8 +1844,12 @@ fi
 # 先记住环境变量里已有的值(用于覆盖 + 标注来源)
 _env_proxy="${AIBOX_PROXY:-}"; _env_tz="${AIBOX_TZ:-}"; _env_lang="${AIBOX_LANG:-}"
 _env_memory="${AIBOX_MEMORY:-}"; _env_cpus="${AIBOX_CPUS:-}"
+_env_trim="${AIBOX_CACHE_TRIM_THRESHOLD:-}"; _env_idle="${AIBOX_DEV_IDLE_STOP:-}"
+_env_user_services="${AIBOX_DEV_USER_SERVICES:-}"
 AIBOX_PROXY=""; AIBOX_TZ=""; AIBOX_LANG=""; AIBOX_MEMORY=""; AIBOX_CPUS=""
+AIBOX_CACHE_TRIM_THRESHOLD=""; AIBOX_DEV_IDLE_STOP=""; AIBOX_DEV_USER_SERVICES=""
 AIBOX_ENV_VARS=()
+AIBOX_DEV_IDLE_IGNORE=()
 conf_exists=0
 # shellcheck disable=SC1090
 [[ -f "$AIBOX_CONF" ]] && { conf_exists=1; source "$AIBOX_CONF"; }   # 此刻 AIBOX_* = 配置文件的值(或空)
@@ -1606,6 +1874,24 @@ if [[ -n "$AIBOX_CPUS" && ! "$AIBOX_CPUS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 CPU_ARGS=()
 [[ -z "$AIBOX_CPUS" ]] || CPU_ARGS=(--cpus "$AIBOX_CPUS")
+
+# 长期容器的可选功能(环境变量 > aibox.conf > 默认),只有长期容器用得到
+AIBOX_CACHE_TRIM_THRESHOLD="${_env_trim:-$AIBOX_CACHE_TRIM_THRESHOLD}"
+AIBOX_DEV_IDLE_STOP="${_env_idle:-$AIBOX_DEV_IDLE_STOP}"
+AIBOX_DEV_USER_SERVICES="${_env_user_services:-$AIBOX_DEV_USER_SERVICES}"
+if [[ -n "$AIBOX_DEV_ACTION" ]]; then
+    aibox_dev_options || exit 1
+    # 豁免名单逐行写进长期容器,模式里不能有换行
+    if (( ${#AIBOX_DEV_IDLE_IGNORE[@]} > 0 )); then
+        for idle_pattern in "${AIBOX_DEV_IDLE_IGNORE[@]}"; do
+            if [[ -z "$idle_pattern" || "$idle_pattern" == *$'\r'* || "$idle_pattern" == *$'\n'* ]]; then
+                echo "错误: aibox.conf 的 AIBOX_DEV_IDLE_IGNORE 里有空项或含换行的项;每项是一行命令行通配模式。" >&2
+                exit 1
+            fi
+        done
+        unset idle_pattern
+    fi
+fi
 
 # 自定义环境变量只从 aibox.conf 的 Bash indexed array 读取。每项按第一个等号拆分,
 # 因而空值、空格及值中的额外等号都能原样保留。这里仅校验并暂存;运行容器前再写入
@@ -1762,11 +2048,27 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
         printf 'AIBOX_HOST_UID=%s\n' "$(id -u)"
         # 辅助脚本先暂存到 ~/.aibox/machine(宿主 Home 内,machine 里同一路径可见),root 步骤从那里同步
         printf 'AIBOX_STAGE=%s\n' "$AIBOX_MACHINE_STAGE"
+        # 长期容器的可选功能,由 root 步骤写到机内 /etc/aibox/ 下,常驻服务每轮读取
+        printf 'AIBOX_CACHE_TRIM_THRESHOLD=%s\n' "$AIBOX_TRIM_THRESHOLD"
+        printf 'AIBOX_DEV_IDLE_STOP=%s\n' "$AIBOX_IDLE_MINUTES"
+        printf 'AIBOX_DEV_USER_SERVICES=%s\n' "$AIBOX_USER_SERVICES"
+        # aibox start / restart 明确要刷新代理;其他入口只在代理配置或程序变了时才重启它,
+        # 免得打断同一台长期容器里其他会话的代理连接
+        case "$AIBOX_DEV_ACTION" in
+            start|restart) printf 'AIBOX_PROXY_FORCE=1\n' ;;
+        esac
     } > "$AIBOX_DEV_SYSTEM_FILE"
     mkdir -p "$AIBOX_MACHINE_STAGE"
+    # 内容没变就不动,变了才原地覆盖。同一台长期容器可能同时有几个会话在启动,各自的 root 步骤都会
+    # 读暂存目录:平时不改写,别的会话就不会读到写了一半的文件。不能「写临时文件再改名」:长期容器的
+    # virtiofs 会缓存目录项,宿主上改名换掉的文件,机内紧接着去读会报 No such file or directory(实测)。
+    aibox_stage_file() {
+        cmp -s "$1" "$AIBOX_MACHINE_STAGE/$2" || cp "$1" "$AIBOX_MACHINE_STAGE/$2"
+    }
     for dev_helper in dev-profile.sh dev-shell.sh dev-configure.sh dev-proxy-run.sh dev-tools.sh \
-                      dev-cache-trim.sh aibox-dev-proxy.service aibox-dev-cache-trim.service; do
-        if ! cp "$SANDBOX_DIR/$dev_helper" "$AIBOX_MACHINE_STAGE/$dev_helper"; then
+                      dev-cache-trim.sh dev-idle-stop.sh aibox-dev-proxy.service \
+                      aibox-dev-cache-trim.service aibox-dev-idle-stop.service; do
+        if ! aibox_stage_file "$SANDBOX_DIR/$dev_helper" "$dev_helper"; then
             echo "错误: 无法暂存长期容器辅助脚本 ${dev_helper}。" >&2
             exit 1
         fi
@@ -1774,8 +2076,23 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
     unset dev_helper
     # Mac 应用控制的容器侧转发器,随其他辅助脚本一起同步进长期容器(装到 /usr/local/bin)
     if [[ -f "$SANDBOX_DIR/computer-use/aibox-mac-mcp" ]] \
-        && ! cp "$SANDBOX_DIR/computer-use/aibox-mac-mcp" "$AIBOX_MACHINE_STAGE/aibox-mac-mcp"; then
+        && ! aibox_stage_file "$SANDBOX_DIR/computer-use/aibox-mac-mcp" aibox-mac-mcp; then
         echo "错误: 无法暂存长期容器辅助脚本 aibox-mac-mcp。" >&2
+        exit 1
+    fi
+    # 空闲自动停止的豁免名单,每行一个命令行通配模式(没有就是空文件)
+    aibox_stage_idle_ignore() {
+        local tmp rc=0
+        tmp="$(mktemp "${TMPDIR:-/tmp}/aibox-idle-ignore.XXXXXX")" || return 1
+        if (( ${#AIBOX_DEV_IDLE_IGNORE[@]} > 0 )); then
+            printf '%s\n' "${AIBOX_DEV_IDLE_IGNORE[@]}" > "$tmp" || rc=1
+        fi
+        (( rc != 0 )) || aibox_stage_file "$tmp" idle-ignore || rc=1
+        rm -f -- "$tmp"
+        return "$rc"
+    }
+    if ! aibox_stage_idle_ignore; then
+        echo "错误: 无法暂存空闲自动停止的豁免名单。" >&2
         exit 1
     fi
     AIBOX_DEV_CUSTOM_NAMES=""
@@ -1797,6 +2114,10 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
         # 不用 bash -c "claude; exec bash -l" 这类带空格的参数,原因见下方同步脚本的说明。
         if [[ "$AIBOX_DEV_ACTION" == "shell" && -n "$AIBOX_DEV_LAUNCH" ]]; then
             printf 'AIBOX_DEV_LAUNCH=%s\n' "$AIBOX_DEV_LAUNCH"
+            # -- 之后交给 CLI 的参数,与 exec 一样转义成单行
+            if (( ${#AIBOX_LAUNCH_ARGS[@]} > 0 )); then
+                printf 'AIBOX_DEV_LAUNCH_ARGS=%s\n' "$(printf '%q ' "${AIBOX_LAUNCH_ARGS[@]}")"
+            fi
         fi
         # aibox exec:同理,命令及参数按 shell 语法转义成单行,由 aibox-dev-shell 还原,
         # 参数里的空格、引号才能原样到达(%q 在 Bash 3.2 与机内 Bash 5 之间通用)。
@@ -1826,11 +2147,29 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
     # container machine run(1.0.0 实测)不按 argv 原样传参,而是把参数用空格拼成一行交给机内 bash
     # 重新解析。脚本首行写成 ":",拼接后第一行是合法的 /bin/sh -c :,其余各行由外层 shell 执行;
     # 若将来按 argv 原样传参,则整段交给 /bin/sh。两种语义下行为一致,所以脚本只用 POSIX 语法。
+    # 同时启动的几个会话按顺序执行这一步(连同最后的配置脚本,锁随 exec 一起传下去),不会并发
+    # install、重启服务;空闲自动停止关机前也要拿这把锁,不会在有人正在进入时关机。
     # shellcheck disable=SC2016 # 在 machine 内由 root 的 shell 展开
     AIBOX_DEV_SYNC_SCRIPT=':
+        # 先装到旁边再改名替换:源文件读不出来时(virtiofs 偶发),GNU install 已经删掉了目标,
+        # 长期容器会缺文件;改名替换则要么是完整的新版,要么原样不动,正在运行的进程也不受影响。
+        put() {
+            install -m "$1" "$2" "$3.aibox-new" && mv -f "$3.aibox-new" "$3" \
+                || { rm -f "$3.aibox-new"; echo "warning: could not install $3" >&2; return 1; }
+        }
+        if command -v flock >/dev/null 2>&1 && exec 9>/run/lock/aibox-dev-sync.lock; then
+            flock -w 120 9 || echo "warning: another aibox session held the sync lock for 120s; continuing" >&2
+        fi
+        mkdir -p /run/aibox
+        date +%s > /run/aibox/last-activity
         if [ -n "${AIBOX_STATE_DIR:-}" ]; then
             mkdir -p /etc/aibox
             printf "%s\n" "$AIBOX_STATE_DIR" > /etc/aibox/state-dir
+            [ -z "${AIBOX_HOST_UID:-}" ] || printf "%s\n" "$AIBOX_HOST_UID" > /etc/aibox/host-uid
+            # 常驻服务每轮读取:缓存释放阈值、空闲自动停止的分钟数(0 = 关闭)
+            [ -z "${AIBOX_CACHE_TRIM_THRESHOLD:-}" ] \
+                || printf "%s\n" "$AIBOX_CACHE_TRIM_THRESHOLD" > /etc/aibox/cache-trim-threshold
+            printf "%s\n" "${AIBOX_DEV_IDLE_STOP:-0}" > /etc/aibox/idle-stop-minutes
             # 机内用户还没有 ~/.claude、~/.codex 时补一个指向 ~/.aibox 的软链接,不经过登录
             # profile 的入口也落到同一目录;已有的真实目录属于旧数据,交给迁移流程处理。
             user_home=""
@@ -1841,44 +2180,89 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
                     chown -h "$AIBOX_HOST_UID" "$user_home/.$name"
                 fi
             done
+            # systemd 用户实例(AIBOX_DEV_USER_SERVICES=on):开机即启动,systemctl --user 托管的程序
+            # 随长期容器自动启动。关掉配置时不在这里 disable-linger,那会立即停掉正在跑的用户服务。
+            if [ "${AIBOX_DEV_USER_SERVICES:-}" = on ] && [ -n "${AIBOX_HOST_UID:-}" ]; then
+                # 镜像里没有 pam_systemd,user@.service 拿不到 XDG_RUNTIME_DIR 会直接退出(实测);补上这一项
+                user_dropin=/etc/systemd/system/user@.service.d/aibox-runtime-dir.conf
+                if [ ! -f "$user_dropin" ]; then
+                    mkdir -p /etc/systemd/system/user@.service.d
+                    printf "[Service]\nEnvironment=XDG_RUNTIME_DIR=/run/user/%%i\n" > "$user_dropin"
+                    systemctl daemon-reload
+                fi
+                user_name="$(getent passwd "$AIBOX_HOST_UID" | cut -d: -f1)"
+                if [ -n "$user_name" ] && [ ! -e "/var/lib/systemd/linger/$user_name" ]; then
+                    loginctl enable-linger "$user_name" \
+                        || echo "warning: could not enable systemd user services for $user_name" >&2
+                fi
+                systemctl start "user@$AIBOX_HOST_UID.service" \
+                    || echo "warning: the systemd user instance for UID $AIBOX_HOST_UID did not start" >&2
+            fi
         fi
         stage="${AIBOX_STAGE:-}"
+        # 代理服务只在代理程序或其单元换了新版时才必须重启,见 aibox-dev-configure
+        proxy_changed=""
         if [ -n "$stage" ] && [ -r "$stage/dev-shell.sh" ]; then
-            install -m 0644 "$stage/dev-profile.sh" /etc/profile.d/aibox-dev.sh
-            install -m 0755 "$stage/dev-shell.sh" /usr/local/bin/aibox-dev-shell
-            install -m 0755 "$stage/dev-configure.sh" /usr/local/sbin/aibox-dev-configure
-            install -m 0755 "$stage/dev-proxy-run.sh" /usr/local/sbin/aibox-dev-proxy-run
-            install -m 0755 "$stage/dev-tools.sh" /usr/local/sbin/aibox-dev-tools
+            put 0644 "$stage/dev-profile.sh" /etc/profile.d/aibox-dev.sh
+            put 0755 "$stage/dev-shell.sh" /usr/local/bin/aibox-dev-shell
+            put 0755 "$stage/dev-configure.sh" /usr/local/sbin/aibox-dev-configure
+            put 0755 "$stage/dev-tools.sh" /usr/local/sbin/aibox-dev-tools
+            if ! cmp -s "$stage/dev-proxy-run.sh" /usr/local/sbin/aibox-dev-proxy-run; then
+                put 0755 "$stage/dev-proxy-run.sh" /usr/local/sbin/aibox-dev-proxy-run && proxy_changed=1
+            fi
             if [ -r "$stage/aibox-mac-mcp" ] && ! cmp -s "$stage/aibox-mac-mcp" /usr/local/bin/aibox-mac-mcp; then
-                install -m 0755 "$stage/aibox-mac-mcp" /usr/local/bin/aibox-mac-mcp
+                put 0755 "$stage/aibox-mac-mcp" /usr/local/bin/aibox-mac-mcp
+            fi
+            if [ -r "$stage/idle-ignore" ]; then
+                put 0644 "$stage/idle-ignore" /etc/aibox/idle-ignore
             fi
             trim_changed=""
             if [ -r "$stage/dev-cache-trim.sh" ] && ! cmp -s "$stage/dev-cache-trim.sh" /usr/local/sbin/aibox-dev-cache-trim; then
-                install -m 0755 "$stage/dev-cache-trim.sh" /usr/local/sbin/aibox-dev-cache-trim
-                trim_changed=1
+                put 0755 "$stage/dev-cache-trim.sh" /usr/local/sbin/aibox-dev-cache-trim && trim_changed=1
+            fi
+            idle_changed=""
+            if [ -r "$stage/dev-idle-stop.sh" ] && ! cmp -s "$stage/dev-idle-stop.sh" /usr/local/sbin/aibox-dev-idle-stop; then
+                put 0755 "$stage/dev-idle-stop.sh" /usr/local/sbin/aibox-dev-idle-stop && idle_changed=1
             fi
             units_changed=""
-            for unit in aibox-dev-proxy.service aibox-dev-cache-trim.service; do
+            for unit in aibox-dev-proxy.service aibox-dev-cache-trim.service aibox-dev-idle-stop.service; do
                 if [ -r "$stage/$unit" ] && ! cmp -s "$stage/$unit" "/etc/systemd/system/$unit"; then
-                    install -m 0644 "$stage/$unit" "/etc/systemd/system/$unit"
+                    put 0644 "$stage/$unit" "/etc/systemd/system/$unit" || continue
                     units_changed=1
+                    case "$unit" in
+                        aibox-dev-proxy.service)      proxy_changed=1 ;;
+                        aibox-dev-cache-trim.service) trim_changed=1 ;;
+                        aibox-dev-idle-stop.service)  idle_changed=1 ;;
+                    esac
                 fi
             done
             [ -z "$units_changed" ] || systemctl daemon-reload
-            # 缓存释放服务常驻运行,脚本或单元更新后要重启才换成新版;没在运行时由配置脚本启动
-            [ -z "$trim_changed$units_changed" ] || systemctl try-restart aibox-dev-cache-trim.service
+            # 常驻服务的脚本或单元更新后要重启才换成新版;没在运行时由配置脚本启动
+            [ -z "$trim_changed" ] || systemctl try-restart aibox-dev-cache-trim.service
+            [ -z "$idle_changed" ] || systemctl try-restart aibox-dev-idle-stop.service
         fi
         # 创建长期容器时还没放 gost 的,后补的 gost 也能直接用上
         gost_src="${AIBOX_STATE_DIR:-}/third_party/gost"
         if [ -n "${AIBOX_STATE_DIR:-}" ] && [ -f "$gost_src" ] && ! cmp -s "$gost_src" /usr/local/bin/gost; then
-            install -m 0755 "$gost_src" /usr/local/bin/gost
+            put 0755 "$gost_src" /usr/local/bin/gost && proxy_changed=1
         fi
+        AIBOX_PROXY_REFRESH="$proxy_changed"
+        export AIBOX_PROXY_REFRESH
         exec /usr/local/sbin/aibox-dev-configure
     '
-    if ! container machine run --name "$DEV_MACHINE_NAME" --root \
-        --env-file "$AIBOX_DEV_SYSTEM_FILE" /bin/sh -c "$AIBOX_DEV_SYNC_SCRIPT"; then
-        echo "错误: 长期容器系统配置失败。" >&2
-        exit 1
+    aibox_dev_sync() {
+        # 输出走 stderr:aibox exec 的 stdout 只留给被执行的命令
+        container machine run --name "$DEV_MACHINE_NAME" --root \
+            --env-file "$AIBOX_DEV_SYSTEM_FILE" /bin/sh -c "$AIBOX_DEV_SYNC_SCRIPT" >&2
+    }
+    if ! aibox_dev_sync; then
+        # 空闲自动停止可能恰好在这时关机。machine run 会把长期容器重新开起来,等 systemd 就绪后再试一次。
+        echo "==> 长期容器系统配置没有完成(可能正赶上它自动停止),3 秒后重试一次。" >&2
+        sleep 3
+        if ! { aibox_dev_wait_systemd && aibox_dev_sync; }; then
+            echo "错误: 长期容器系统配置失败。" >&2
+            exit 1
+        fi
     fi
 
     case "$AIBOX_DEV_ACTION" in
@@ -1957,9 +2341,16 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
             fi
             ;;
         exec)
-            echo "==> 在长期容器内执行命令"
-            if container machine run --interactive --tty --name "$DEV_MACHINE_NAME" \
-                --env-file "$AIBOX_DEV_ENV_FILE" /usr/local/bin/aibox-dev-shell; then
+            # 提示走 stderr,stdout 只留给被执行的命令;stdin 和 stdout 都是终端时才分配 tty,
+            # 否则管道、重定向拿到的输出会混进 stderr 和 \r
+            echo "==> 在长期容器内执行命令: $AIBOX_DEV_WORKDIR" >&2
+            dev_exec_tty=(--interactive)
+            if [[ -t 0 && -t 1 ]]; then
+                dev_exec_tty=(--interactive --tty)
+            fi
+            if container machine run "${dev_exec_tty[@]}" --name "$DEV_MACHINE_NAME" \
+                --env-file "$AIBOX_DEV_ENV_FILE" --workdir "$AIBOX_DEV_WORKDIR" \
+                /usr/local/bin/aibox-dev-shell; then
                 dev_status=0
             else
                 dev_status=$?
@@ -2136,7 +2527,9 @@ if [[ "$HOST_DIR" == "/" || "$HOME/" == "$HOST_DIR"/* ]]; then
     echo "==> 挂载目录包含整个家目录:工作目录改为 ~/.aibox/home-workdir(避免 Claude Code 启动时遍历),"
     echo "    挂载内容仍在 /workspace/$PROJECT_NAME 下"
     if [[ "$LAUNCH" == "claude" ]]; then
-        LAUNCH="claude --add-dir /workspace/$PROJECT_NAME"
+        # --add-dir 接受多个目录,会把后面的位置参数(比如提示词)也当成目录吞掉,
+        # 所以放在用户参数之后
+        LAUNCH_SUFFIX=" --add-dir /workspace/$PROJECT_NAME"
     else
         echo "    在容器里手动运行 claude 时,加 --add-dir /workspace/$PROJECT_NAME 才能直接读写其中的文件"
     fi
@@ -2145,8 +2538,13 @@ fi
 # 容器内要执行的命令:
 #   带子命令 -> 先跑目标工具,工具退出后 exec 进交互 shell(读 .bashrc,提示符/代理变量都在)
 #   不带     -> 直接进交互 shell
+#   -- 之后的用户参数逐个按 shell 语法转义后拼进命令行,空格、引号、中文原样到达
 if [[ -n "$LAUNCH" ]]; then
-    CMD=(bash -c "$LAUNCH; exec bash")
+    LAUNCH_LINE="$LAUNCH"
+    if (( ${#AIBOX_LAUNCH_ARGS[@]} > 0 )); then
+        LAUNCH_LINE="$LAUNCH_LINE$(printf ' %q' "${AIBOX_LAUNCH_ARGS[@]}")"
+    fi
+    CMD=(bash -c "$LAUNCH_LINE$LAUNCH_SUFFIX; exec bash")
 else
     CMD=(bash)
 fi

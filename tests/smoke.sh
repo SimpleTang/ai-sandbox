@@ -17,6 +17,7 @@ bash -n \
     "$ROOT/dev-proxy-run.sh" \
     "$ROOT/dev-tools.sh" \
     "$ROOT/dev-cache-trim.sh" \
+    "$ROOT/dev-idle-stop.sh" \
     "$ROOT/clipboard-bridge/install-host.sh" \
     "$ROOT/clipboard-bridge/xclip-shim.sh" \
     "$ROOT/clipboard-bridge/img.sh" \
@@ -116,6 +117,7 @@ STUB_DEV_SYSTEMD_FAIL=0
 STUB_MACHINE_HOME=""
 STUB_MACHINE_BUSY=""
 STUB_CONTAINER_VERSION="1.6.0"
+STUB_MAXFILES="491520"
 ORIGINAL_PATH="$PATH"
 HOST_STUB_PATH="$STUB_BIN:$ORIGINAL_PATH"
 
@@ -123,8 +125,9 @@ mkdir -p "$FIXTURE" "$STUB_BIN" "$TEST_HOME" "$RUN_TMP" "$PROJECT"
 cp "$ROOT/ai-box" "$ROOT/aibox-ui.sh" "$ROOT/Dockerfile" "$ROOT/Dockerfile.dev" "$ROOT/Dockerfile.update" \
     "$ROOT/.dockerignore" "$ROOT/entrypoint.sh" "$ROOT/network-lockdown.sh" "$ROOT/user-exec.sh" \
     "$ROOT/enter-shell.sh" "$ROOT/dev-profile.sh" "$ROOT/dev-shell.sh" "$ROOT/dev-configure.sh" \
-    "$ROOT/dev-proxy-run.sh" "$ROOT/dev-tools.sh" "$ROOT/dev-cache-trim.sh" "$ROOT/aibox-dev-proxy.service" \
-    "$ROOT/aibox-dev-cache-trim.service" "$FIXTURE/"
+    "$ROOT/dev-proxy-run.sh" "$ROOT/dev-tools.sh" "$ROOT/dev-cache-trim.sh" "$ROOT/dev-idle-stop.sh" \
+    "$ROOT/aibox-dev-proxy.service" "$ROOT/aibox-dev-cache-trim.service" "$ROOT/aibox-dev-idle-stop.service" \
+    "$FIXTURE/"
 cp -R "$ROOT/clipboard-bridge" "$FIXTURE/clipboard-bridge"
 cp -R "$ROOT/computer-use" "$FIXTURE/computer-use"
 
@@ -179,6 +182,20 @@ fi
 if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
     [ "${STUB_IMAGE_PRESENT:-1}" -eq 1 ]
     exit $?
+fi
+
+# STUB_SYNC_FAIL_ONCE: the root sync step fails once (the machine went down under it).
+if [ "${1:-}" = "machine" ] && [ "${2:-}" = "run" ] && [ -n "${STUB_SYNC_FAIL_ONCE:-}" ] \
+    && [ -f "$STUB_SYNC_FAIL_ONCE" ]; then
+    for arg in "$@"; do
+        case "$arg" in
+            *'exec /usr/local/sbin/aibox-dev-configure'*)
+                rm -f "$STUB_SYNC_FAIL_ONCE"
+                echo "machine stopped" >&2
+                exit 1
+                ;;
+        esac
+    done
 fi
 
 if [ "${1:-}" = "machine" ] && [ "${2:-}" = "run" ]; then
@@ -318,6 +335,15 @@ case "${1:-}" in
     *)  echo "${STUB_UNAME:-Darwin}" ;;
 esac
 STUB
+# The persistent machine's cache trim threshold follows the Mac's kern.maxfiles.
+cat > "$STUB_BIN/sysctl" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *kern.maxfiles*) echo "${STUB_MAXFILES:-491520}" ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_BIN/sysctl"
 chmod +x "$STUB_BIN/container" "$STUB_BIN/curl" "$STUB_BIN/launchctl" "$STUB_BIN/uname" \
     "$FIXTURE/ai-box" "$FIXTURE/entrypoint.sh"
 
@@ -391,9 +417,10 @@ run_fixture() (
     export TMPDIR="$RUN_TMP"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     export ANTHROPIC_API_KEY="host-anthropic-key-must-not-be-forwarded"
     unset OPENAI_API_KEY AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
+    unset AIBOX_CACHE_TRIM_THRESHOLD AIBOX_DEV_IDLE_STOP AIBOX_DEV_USER_SERVICES
     [ -z "${FIXTURE_MEMORY:-}" ] || export AIBOX_MEMORY="$FIXTURE_MEMORY"
     unset FIXED_SOCKS_HOST FIXED_SOCKS_PORT FIXED_SOCKS_USER FIXED_SOCKS_PASS
     "$FIXTURE/ai-box" tmp "$PROJECT"
@@ -405,11 +432,22 @@ run_fixture_command() (
     export TMPDIR="$RUN_TMP"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     unset AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
+    unset AIBOX_CACHE_TRIM_THRESHOLD AIBOX_DEV_IDLE_STOP AIBOX_DEV_USER_SERVICES
     unset FIXED_SOCKS_HOST FIXED_SOCKS_PORT FIXED_SOCKS_USER FIXED_SOCKS_PASS
     "$FIXTURE/ai-box" "$@"
 )
+
+# The environment the root sync step got on its most recent run (from STUB_ENV_LOG).
+last_root_env() {
+    awk '
+        /^ENV_FOR machine run --name aibox-dev --root / { block = ""; capture = 1 }
+        capture { block = block $0 "\n" }
+        capture && /^END_ENV$/ { capture = 0; last = block }
+        END { printf "%s", last }
+    ' "$STUB_ENV_LOG"
+}
 
 # Most cases run as an already-migrated install; the legacy-migration cases below
 # remove this marker explicitly.
@@ -499,6 +537,45 @@ run_fixture_command tmp cc "$PROJECT" > "$TMP_ROOT/project-cc.output" 2>&1 \
 assert_arg_pair -w '/workspace/project'
 assert_file_contains "$STUB_ARGS" 'claude; exec bash' "aibox tmp cc on a project changed the claude command"
 assert_file_omits "$STUB_ARGS" '--add-dir' "aibox tmp cc on a project passed --add-dir"
+
+# aibox tmp cc [/path] -- <args>: each argument is shell-quoted into the command line, so
+# running that line hands claude exactly the original arguments.
+TMP_LAUNCH_BIN="$TMP_ROOT/tmp-launch-bin"
+mkdir -p "$TMP_LAUNCH_BIN"
+cat > "$TMP_LAUNCH_BIN/claude" <<'STUB'
+#!/bin/sh
+for arg in "$@"; do printf '%s\n' "$arg"; done > "$TMP_LAUNCH_MARK"
+STUB
+chmod +x "$TMP_LAUNCH_BIN/claude"
+TMP_LAUNCH_MARK="$TMP_ROOT/tmp-launch.mark"
+reset_stub_files
+run_fixture_command tmp cc "$PROJECT" -- --resume 'a b' '你好 "x"' "it's" \
+    > "$TMP_ROOT/tmp-cc-args.output" 2>&1 || fail "aibox tmp cc with CLI arguments failed"
+assert_arg_pair -w '/workspace/project'
+tmp_launch_line="$(arg_value_after -c)" || fail "aibox tmp cc -- did not run a bash -c command line"
+case "$tmp_launch_line" in
+    claude\ *'; exec bash') ;;
+    *) fail "aibox tmp cc -- built an unexpected command line: $tmp_launch_line" ;;
+esac
+PATH="$TMP_LAUNCH_BIN:$PATH" TMP_LAUNCH_MARK="$TMP_LAUNCH_MARK" \
+    bash -c "${tmp_launch_line%; exec bash}" < /dev/null || fail "the aibox tmp cc command line did not run"
+printf '%s\n' --resume 'a b' '你好 "x"' "it's" > "$TMP_ROOT/tmp-launch.expected"
+cmp -s "$TMP_ROOT/tmp-launch.expected" "$TMP_LAUNCH_MARK" \
+    || fail "aibox tmp cc -- arguments did not reach claude verbatim"
+# With the home as the mount, --add-dir goes after the user's arguments: it takes several
+# directories and would swallow a prompt that followed it.
+reset_stub_files
+run_fixture_command tmp cc "$TEST_HOME" -- 'fix it' > "$TMP_ROOT/tmp-cc-home-args.output" 2>&1 \
+    || fail "aibox tmp cc on the home with a prompt failed"
+assert_file_contains "$STUB_ARGS" "claude fix\\ it --add-dir ${home_workdir%/.aibox/home-workdir}; exec bash" \
+    "aibox tmp cc put --add-dir before the user's arguments"
+reset_stub_files
+if run_fixture_command tmp cc "$PROJECT" --resume > "$TMP_ROOT/tmp-cc-bad.output" 2>&1; then
+    fail "aibox tmp cc accepted CLI arguments without --"
+fi
+assert_file_contains "$TMP_ROOT/tmp-cc-bad.output" '写在 -- 之后' \
+    "aibox tmp cc without -- did not explain where CLI arguments go"
+[ ! -f "$STUB_CALLED" ] || fail "aibox tmp cc with misplaced arguments still started a container"
 
 # Legacy login state lives in two places: the checkout's creds/ (temporary containers) and
 # the machine user's own ~/.claude (persistent container). The first launch copies it into
@@ -696,7 +773,55 @@ run_fixture_command migrate > "$TMP_ROOT/migrate-done.output" 2>&1 \
 assert_file_contains "$TMP_ROOT/migrate-done.output" '已经迁移过' \
     "aibox migrate did not report a completed migration"
 
-rm -rf "$FIXTURE/creds" "$MACHINE_HOME_DIR" "$LEGACY_DST"
+# aibox migrate --from: the old install lives in another directory (Homebrew, a fresh clone),
+# where the automatic check never looks. Its data is copied, the source stays untouched,
+# existing ~/.aibox state is set aside and an existing aibox.conf is kept.
+OLD_INSTALL="$TMP_ROOT/old install"
+rm -rf "$FIXTURE/creds" "$MACHINE_HOME_DIR" "$LEGACY_DST" "$OLD_INSTALL"
+mkdir -p "$OLD_INSTALL/creds/claude/projects/-workspace-p" "$OLD_INSTALL/creds/codex" "$OLD_INSTALL/third_party"
+printf 'old-md\n' > "$OLD_INSTALL/creds/claude/CLAUDE.md"
+printf 'old-session\n' > "$OLD_INSTALL/creds/claude/projects/-workspace-p/s.jsonl"
+printf 'old-codex\n' > "$OLD_INSTALL/creds/codex/auth.json"
+printf 'AIBOX_TZ="UTC"\n' > "$OLD_INSTALL/aibox.conf"
+printf 'gost-binary\n' > "$OLD_INSTALL/third_party/gost"
+old_install_sum() { (cd "$OLD_INSTALL" && find . -type f -exec cksum {} + | sort); }
+old_install_sum > "$TMP_ROOT/old-install.before"
+mkdir -p "$LEGACY_DST/claude"
+printf 'choice=none\n' > "$LEGACY_DST/.migrated"
+printf 'new-login\n' > "$LEGACY_DST/claude/existing"
+printf 'AIBOX_TZ="Asia/Shanghai"\n' > "$LEGACY_DST/aibox.conf"
+STUB_MACHINE_LIST=""
+reset_stub_files
+run_fixture_command migrate --from "$OLD_INSTALL" < /dev/null > "$TMP_ROOT/migrate-from.output" 2>&1 \
+    || fail "aibox migrate --from failed"
+old_install_sum > "$TMP_ROOT/old-install.after"
+cmp -s "$TMP_ROOT/old-install.before" "$TMP_ROOT/old-install.after" \
+    || fail "aibox migrate --from changed the old install"
+assert_file_has_line "$LEGACY_DST/claude/CLAUDE.md" 'old-md' "aibox migrate --from did not copy Claude state"
+assert_file_has_line "$LEGACY_DST/claude/projects/-workspace-p/s.jsonl" 'old-session' \
+    "aibox migrate --from did not copy Claude sessions"
+assert_file_has_line "$LEGACY_DST/codex/auth.json" 'old-codex' "aibox migrate --from did not copy Codex state"
+assert_file_has_line "$LEGACY_DST/third_party/gost" 'gost-binary' "aibox migrate --from did not copy gost"
+[ ! -e "$LEGACY_DST/claude/existing" ] || fail "aibox migrate --from mixed existing state with the old one"
+ls -d "$LEGACY_DST"/claude.before-migrate-* >/dev/null 2>&1 \
+    || fail "aibox migrate --from did not set existing Claude state aside"
+assert_file_has_line "$LEGACY_DST/aibox.conf" 'AIBOX_TZ="Asia/Shanghai"' \
+    "aibox migrate --from overwrote the existing aibox.conf"
+from_conf="$(ls "$LEGACY_DST"/aibox.conf.from-* 2>/dev/null | head -n 1)"
+[ -n "$from_conf" ] && grep -qxF 'AIBOX_TZ="UTC"' "$from_conf" \
+    || fail "aibox migrate --from did not keep the old aibox.conf next to the existing one"
+assert_file_contains "$LEGACY_DST/.migrated" 'choice=from:' "aibox migrate --from did not record the migration"
+if run_fixture_command migrate --from "$TMP_ROOT/no-such-dir" > "$TMP_ROOT/migrate-from-missing.output" 2>&1; then
+    fail "aibox migrate --from accepted a missing directory"
+fi
+mkdir -p "$TMP_ROOT/empty-install"
+if run_fixture_command migrate --from "$TMP_ROOT/empty-install" > "$TMP_ROOT/migrate-from-empty.output" 2>&1; then
+    fail "aibox migrate --from accepted a directory without old data"
+fi
+assert_file_contains "$TMP_ROOT/migrate-from-empty.output" '没有旧版数据' \
+    "aibox migrate --from did not explain that the directory holds no old data"
+
+rm -rf "$FIXTURE/creds" "$MACHINE_HOME_DIR" "$LEGACY_DST" "$OLD_INSTALL" "$TMP_ROOT/empty-install"
 mkdir -p "$LEGACY_DST"
 printf 'choice=test\n' > "$LEGACY_DST/.migrated"
 STUB_MACHINE_LIST=""
@@ -975,6 +1100,31 @@ case "$root_env_block" in
 esac
 assert_file_omits "$STUB_ENV_COPY" 'AIBOX_DEV_LAUNCH=' \
     "a plain aibox shell asked the machine to launch a tool"
+# Machine options: the cache trim threshold follows kern.maxfiles (491520 here), idle stop
+# is off, and a plain session must not force a proxy restart that cuts other sessions.
+case "$root_env_block" in
+    *'AIBOX_CACHE_TRIM_THRESHOLD=49152'*) ;;
+    *) fail "dev root configuration did not get a threshold of kern.maxfiles / 10" ;;
+esac
+case "$root_env_block" in
+    *'AIBOX_DEV_IDLE_STOP=0'*) ;;
+    *) fail "idle stop is not off by default" ;;
+esac
+case "$root_env_block" in
+    *'AIBOX_PROXY_FORCE='*) fail "a plain session forced a proxy restart" ;;
+esac
+case "$root_env_block" in
+    *'flock -w 120 9'*) ;;
+    *) fail "concurrent root sync steps are not serialized" ;;
+esac
+case "$root_env_block" in
+    *'date +%s > /run/aibox/last-activity'*) ;;
+    *) fail "the root sync step does not record activity for idle stop" ;;
+esac
+case "$root_env_block" in
+    *'AIBOX_PROXY_REFRESH="$proxy_changed"'*) ;;
+    *) fail "the root sync step does not tell the configuration whether the proxy changed" ;;
+esac
 assert_file_has_line "$STUB_ENV_MODE" '600' "dev env-file permissions were not 0600"
 dev_env_file_path="$(sed -n '1p' "$STUB_ENV_PATH")"
 [ ! -e "$dev_env_file_path" ] || fail "dev launcher did not remove its env-file"
@@ -1036,23 +1186,155 @@ assert_file_contains "$STUB_CALLS" '/usr/local/sbin/aibox-dev-configure' \
     "dev restart did not reapply machine configuration"
 
 # container machine run re-splits plain arguments on spaces, so exec passes the command
-# shell-quoted through the env-file and the machine wrapper restores it verbatim.
+# shell-quoted through the env-file and the machine wrapper restores it verbatim. Wrapper
+# scripts use exec, so it runs in the caller's directory, leaves stdout to the command and
+# allocates a tty only when stdin and stdout are terminals (here they are not).
+DEV_EXEC_DIR="$TEST_HOME/项目 dir"
+mkdir -p "$DEV_EXEC_DIR"
+DEV_EXEC_DIR_REAL="$(cd -P "$DEV_EXEC_DIR" && pwd)"
 reset_stub_files
-run_fixture_command exec printf '%s|' 'two words' "it's" > "$TMP_ROOT/dev-exec.output" 2>&1 \
+(cd "$DEV_EXEC_DIR" && run_fixture_command exec printf '%s|' 'two words' "it's" '你好 "x"') \
+    > "$TMP_ROOT/dev-exec.output" 2> "$TMP_ROOT/dev-exec.stderr" \
     || fail "executing a command in the persistent machine failed"
 assert_file_contains "$STUB_CALLS" \
-    'CALL machine run --interactive --tty --name aibox-dev' \
-    "dev exec did not allocate an interactive machine process"
-assert_file_contains "$STUB_CALLS" '/usr/local/bin/aibox-dev-shell' \
-    "dev exec did not run through the environment wrapper"
+    "CALL machine run --interactive --name aibox-dev --env-file" \
+    "dev exec did not run an interactive machine process"
+assert_file_omits "$STUB_CALLS" 'CALL machine run --interactive --tty' \
+    "dev exec allocated a tty although stdin and stdout are not terminals"
+assert_file_contains "$STUB_CALLS" "--workdir $DEV_EXEC_DIR_REAL /usr/local/bin/aibox-dev-shell" \
+    "dev exec did not run in the caller's directory through the environment wrapper"
 assert_file_omits "$STUB_CALLS" 'two words' \
     "dev exec passed its arguments on the machine run command line"
+[ ! -s "$TMP_ROOT/dev-exec.output" ] || fail "dev exec wrote launcher messages to stdout"
+assert_file_contains "$TMP_ROOT/dev-exec.stderr" '在长期容器内执行命令' \
+    "dev exec no longer reports what it runs on stderr"
 dev_exec_value="$(sed -n 's/^AIBOX_DEV_EXEC=//p' "$STUB_ENV_COPY")"
 [ -n "$dev_exec_value" ] || fail "dev exec did not pass its command through the env-file"
 AIBOX_DEV_EXEC="$dev_exec_value" /bin/bash "$ROOT/dev-shell.sh" > "$TMP_ROOT/dev-exec.result" 2>&1 \
     || fail "the machine wrapper could not run the quoted exec command"
-[ "$(cat "$TMP_ROOT/dev-exec.result")" = "two words|it's|" ] \
-    || fail "dev exec did not preserve arguments with spaces and quotes"
+[ "$(cat "$TMP_ROOT/dev-exec.result")" = "two words|it's|你好 \"x\"|" ] \
+    || fail "dev exec did not preserve arguments with spaces, quotes and non-ASCII text"
+
+# The machine sees only the home. exec refuses a directory outside it instead of running
+# the command somewhere else; -C picks the directory explicitly.
+reset_stub_files
+if (cd "$TMP_ROOT" && run_fixture_command exec pwd) > "$TMP_ROOT/dev-exec-outside.output" 2>&1; then
+    fail "dev exec ran a command from a directory outside the home"
+fi
+assert_file_contains "$TMP_ROOT/dev-exec-outside.output" 'aibox exec -C' \
+    "dev exec outside the home did not explain how to pick a directory"
+[ ! -f "$STUB_CALLS" ] || assert_file_omits "$STUB_CALLS" '/usr/local/bin/aibox-dev-shell' \
+    "dev exec reached the machine from a directory outside the home"
+reset_stub_files
+(cd "$TMP_ROOT" && run_fixture_command exec -C "$DEV_EXEC_DIR" pwd) > "$TMP_ROOT/dev-exec-dir.output" 2>&1 \
+    || fail "dev exec -C failed"
+assert_file_contains "$STUB_CALLS" "--workdir $DEV_EXEC_DIR_REAL /usr/local/bin/aibox-dev-shell" \
+    "dev exec -C did not run in the given directory"
+reset_stub_files
+if run_fixture_command exec -C "$TMP_ROOT" pwd > "$TMP_ROOT/dev-exec-dir-outside.output" 2>&1; then
+    fail "dev exec -C accepted a directory outside the home"
+fi
+[ ! -f "$STUB_CALLS" ] || assert_file_omits "$STUB_CALLS" '/usr/local/bin/aibox-dev-shell' \
+    "dev exec -C reached the machine with a directory outside the home"
+
+# aibox cc -- <args>: the arguments reach the CLI verbatim (restored by the machine
+# wrapper below). Without -- the extra arguments are rejected with a hint.
+reset_stub_files
+(cd "$DEV_EXEC_DIR" && run_fixture_command cc -- --resume 'a b' '你好 "x"' "it's") \
+    > "$TMP_ROOT/dev-cc-args.output" 2>&1 || fail "aibox cc with CLI arguments failed"
+assert_file_contains "$STUB_CALLS" "--workdir $DEV_EXEC_DIR_REAL /usr/local/bin/aibox-dev-shell" \
+    "aibox cc -- did not start in the current directory"
+assert_file_has_line "$STUB_ENV_COPY" 'AIBOX_DEV_LAUNCH=claude' "aibox cc -- did not launch claude"
+dev_launch_args="$(sed -n 's/^AIBOX_DEV_LAUNCH_ARGS=//p' "$STUB_ENV_COPY")"
+[ -n "$dev_launch_args" ] || fail "aibox cc -- did not pass its arguments through the env-file"
+assert_file_omits "$STUB_CALLS" 'a b' "aibox cc -- passed its arguments on the machine run command line"
+for bad_launch in "--resume" "$DEV_EXEC_DIR extra"; do
+    # shellcheck disable=SC2086 # the second case is two words on purpose
+    if run_fixture_command cc $bad_launch > "$TMP_ROOT/dev-cc-bad.output" 2>&1; then
+        fail "aibox cc accepted CLI arguments without --: $bad_launch"
+    fi
+    assert_file_contains "$TMP_ROOT/dev-cc-bad.output" '写在 -- 之后' \
+        "aibox cc without -- did not explain where CLI arguments go"
+done
+
+# Machine options from aibox.conf reach the root sync step: the cache trim threshold
+# (kern.maxfiles / 10 between 10000 and 50000, or set by hand), idle stop and its ignore
+# list, and systemd user services. aibox start forces a proxy refresh.
+cp "$TEST_HOME/.aibox/aibox.conf" "$TMP_ROOT/dev-conf.saved"
+for maxfiles_case in 184320:18432 50000:10000 4000000:50000; do
+    reset_stub_files
+    STUB_MAXFILES="${maxfiles_case%%:*}" run_fixture_command start > "$TMP_ROOT/dev-trim.output" 2>&1 \
+        || fail "start with kern.maxfiles=${maxfiles_case%%:*} failed"
+    case "$(last_root_env)" in
+        *"AIBOX_CACHE_TRIM_THRESHOLD=${maxfiles_case#*:}"*) ;;
+        *) fail "kern.maxfiles=${maxfiles_case%%:*} did not give a threshold of ${maxfiles_case#*:}" ;;
+    esac
+    case "$(last_root_env)" in
+        *'AIBOX_PROXY_FORCE=1'*) ;;
+        *) fail "aibox start did not force a proxy refresh" ;;
+    esac
+done
+cat >> "$TEST_HOME/.aibox/aibox.conf" <<'CONF'
+AIBOX_CACHE_TRIM_THRESHOLD="12345"
+AIBOX_DEV_IDLE_STOP="on"
+AIBOX_DEV_USER_SERVICES="on"
+AIBOX_DEV_IDLE_IGNORE=(
+    '*/fuliu daemon'
+    '*my agent --serve*'
+)
+CONF
+reset_stub_files
+run_fixture_command start > "$TMP_ROOT/dev-options.output" 2>&1 || fail "start with machine options failed"
+dev_options_env="$(last_root_env)"
+# The image has no pam_systemd, so user@.service needs XDG_RUNTIME_DIR from a drop-in.
+for expected_option in AIBOX_CACHE_TRIM_THRESHOLD=12345 AIBOX_DEV_IDLE_STOP=30 AIBOX_DEV_USER_SERVICES=on \
+                       'loginctl enable-linger' 'Environment=XDG_RUNTIME_DIR=/run/user/%%i' \
+                       '/etc/aibox/idle-stop-minutes' '/etc/aibox/cache-trim-threshold'; do
+    case "$dev_options_env" in
+        *"$expected_option"*) ;;
+        *) fail "the root sync step is missing $expected_option" ;;
+    esac
+done
+printf '%s\n' '*/fuliu daemon' '*my agent --serve*' > "$TMP_ROOT/idle-ignore.expected"
+cmp -s "$TMP_ROOT/idle-ignore.expected" "$TEST_HOME/.aibox/machine/idle-ignore" \
+    || fail "the idle stop ignore list was not staged one pattern per line"
+printf 'AIBOX_DEV_IDLE_STOP="45"\nAIBOX_DEV_IDLE_IGNORE=()\n' >> "$TEST_HOME/.aibox/aibox.conf"
+reset_stub_files
+run_fixture_command start > "$TMP_ROOT/dev-idle-45.output" 2>&1 || fail "start with a 45-minute idle stop failed"
+case "$(last_root_env)" in
+    *'AIBOX_DEV_IDLE_STOP=45'*) ;;
+    *) fail "a numeric AIBOX_DEV_IDLE_STOP did not reach the machine" ;;
+esac
+[ ! -s "$TEST_HOME/.aibox/machine/idle-ignore" ] || fail "an emptied ignore list left stale patterns staged"
+printf 'AIBOX_DEV_IDLE_STOP="soon"\n' >> "$TEST_HOME/.aibox/aibox.conf"
+reset_stub_files
+run_fixture_command start > "$TMP_ROOT/dev-idle-bad.output" 2>&1 \
+    || fail "an unrecognized AIBOX_DEV_IDLE_STOP stopped the launch"
+assert_file_contains "$TMP_ROOT/dev-idle-bad.output" 'AIBOX_DEV_IDLE_STOP' \
+    "an unrecognized AIBOX_DEV_IDLE_STOP was not reported"
+case "$(last_root_env)" in
+    *'AIBOX_DEV_IDLE_STOP=0'*) ;;
+    *) fail "an unrecognized AIBOX_DEV_IDLE_STOP did not turn idle stop off" ;;
+esac
+printf 'AIBOX_CACHE_TRIM_THRESHOLD="lots"\n' >> "$TEST_HOME/.aibox/aibox.conf"
+reset_stub_files
+if run_fixture_command start > "$TMP_ROOT/dev-trim-bad.output" 2>&1; then
+    fail "an invalid AIBOX_CACHE_TRIM_THRESHOLD was accepted"
+fi
+assert_file_contains "$TMP_ROOT/dev-trim-bad.output" 'AIBOX_CACHE_TRIM_THRESHOLD' \
+    "an invalid AIBOX_CACHE_TRIM_THRESHOLD was not reported"
+mv "$TMP_ROOT/dev-conf.saved" "$TEST_HOME/.aibox/aibox.conf"
+
+# A failed root sync step (the machine may have been stopping for idle stop right then)
+# is retried once after waiting for systemd again.
+touch "$TMP_ROOT/sync-fail-once"
+reset_stub_files
+STUB_SYNC_FAIL_ONCE="$TMP_ROOT/sync-fail-once" run_fixture_command start > "$TMP_ROOT/dev-sync-retry.output" 2>&1 \
+    || fail "a root sync step that failed once was not retried"
+[ ! -e "$TMP_ROOT/sync-fail-once" ] || fail "the failing root sync stub was never reached"
+[ "$(grep -c 'exec /usr/local/sbin/aibox-dev-configure' "$STUB_CALLS")" -eq 2 ] \
+    || fail "the root sync step was not run exactly twice after one failure"
+assert_file_contains "$TMP_ROOT/dev-sync-retry.output" '重试一次' "the sync retry was not reported"
 
 reset_stub_files
 printf 'n\n' | run_fixture_command update cc > "$TMP_ROOT/dev-update-cancel.output" 2>&1 \
@@ -1133,6 +1415,21 @@ assert_file_contains "$TMP_ROOT/dev-status.output" '1.6.0(已验证 1.6.0)' \
     "status did not report the Apple container version against the verified one"
 assert_file_contains "$TMP_ROOT/dev-status.output" '== 长期容器 ==' \
     "dev status is missing its readable heading"
+assert_file_contains "$TMP_ROOT/dev-status.output" '空闲停止   : 关闭' \
+    "status did not show that idle stop is off"
+assert_file_contains "$TMP_ROOT/dev-status.output" '缓存超过 49152 个文件时释放(自动,kern.maxfiles=491520)' \
+    "status did not show the cache trim threshold and where it comes from"
+cp "$TEST_HOME/.aibox/aibox.conf" "$TMP_ROOT/status-conf.saved"
+printf 'AIBOX_DEV_IDLE_STOP="on"\nAIBOX_DEV_IDLE_IGNORE=("*/x daemon")\n' >> "$TEST_HOME/.aibox/aibox.conf"
+mkdir -p "$TEST_HOME/.aibox/machine"
+printf '2026-11-30 10:00:00 idle 30m, stopped (limit 30m)\n' > "$TEST_HOME/.aibox/machine/idle-stop.log"
+run_fixture_command status > "$TMP_ROOT/dev-status-idle.output" 2>&1 \
+    || fail "status with idle stop turned on failed"
+assert_file_contains "$TMP_ROOT/dev-status-idle.output" \
+    '长期容器空闲 30 分钟后自动停止;豁免 1 个后台程序;上次自动停止 2026-11-30 10:00:00' \
+    "status did not show the idle stop setting and the last automatic stop"
+mv "$TMP_ROOT/status-conf.saved" "$TEST_HOME/.aibox/aibox.conf"
+rm -f "$TEST_HOME/.aibox/machine/idle-stop.log"
 # Field extraction uses macOS plutil, which Linux runners do not have; the launcher only
 # runs on macOS anyway.
 if [ "$(uname -s)" = Darwin ]; then
@@ -1326,6 +1623,14 @@ grep -qF 'ENTRYPOINT ["/sbin/init"]' "$ROOT/Dockerfile.dev" \
     || fail "development-machine image does not boot /sbin/init"
 grep -qF 'systemctl restart aibox-dev-proxy.service' "$ROOT/dev-configure.sh" \
     || fail "development-machine configuration does not refresh its proxy service"
+# A new session must not restart a running proxy whose upstream did not change: that cuts
+# the other sessions' connections.
+grep -qF 'systemctl is-active --quiet aibox-dev-proxy.service' "$ROOT/dev-configure.sh" \
+    || fail "development-machine configuration restarts a running, unchanged proxy"
+grep -qF 'AIBOX_PROXY_FORCE' "$ROOT/dev-configure.sh" \
+    || fail "aibox start / restart can no longer force a proxy refresh"
+grep -qF 'AIBOX_PROXY_REFRESH' "$ROOT/dev-configure.sh" \
+    || fail "a new gost or proxy helper no longer restarts the proxy"
 grep -qF 'systemctl show --property=SystemState --value' "$ROOT/dev-configure.sh" \
     || fail "development-machine configuration does not wait for systemd readiness"
 grep -qF 'chmod 0711 /run/aibox' "$ROOT/dev-configure.sh" \
@@ -1400,6 +1705,115 @@ grep -v '^fuse_inode' "$CACHE_TRIM_SLAB" > "$CACHE_TRIM_SLAB.new"
 mv "$CACHE_TRIM_SLAB.new" "$CACHE_TRIM_SLAB"
 cache_trim || fail "cache trim failed without a virtiofs mount"
 [ ! -s "$CACHE_TRIM_DROP" ] || fail "cache trim dropped caches without a virtiofs mount"
+# The launcher writes the threshold to /etc/aibox; the service re-reads it on every check
+# and falls back to 50000 (with one warning) when the file holds something else.
+CACHE_TRIM_THRESHOLD_FILE="$TMP_ROOT/cache-trim-threshold"
+cache_trim_with() {
+    printf '%s\n' "$1" > "$CACHE_TRIM_THRESHOLD_FILE"
+    : > "$CACHE_TRIM_DROP"
+    AIBOX_SLABINFO="$CACHE_TRIM_SLAB" AIBOX_DROP_CACHES="$CACHE_TRIM_DROP" \
+    AIBOX_CACHE_TRIM_THRESHOLD_FILE="$CACHE_TRIM_THRESHOLD_FILE" \
+        /bin/bash "$ROOT/dev-cache-trim.sh" --once > "$TMP_ROOT/cache-trim.output" 2>&1
+}
+cat > "$CACHE_TRIM_SLAB" <<'SLAB'
+slabinfo - version: 2.1
+fuse_inode         24761  24768    896   18    4 : tunables    0    0    0 : slabdata   1376   1376      0
+SLAB
+cache_trim_with 20000 || fail "cache trim failed with a lower threshold"
+assert_file_has_line "$CACHE_TRIM_DROP" '2' "cache trim ignored a lower threshold from /etc/aibox"
+assert_file_contains "$TMP_ROOT/cache-trim.output" '(threshold 20000)' "cache trim did not log the threshold it used"
+cache_trim_with 30000 || fail "cache trim failed with a higher threshold"
+[ ! -s "$CACHE_TRIM_DROP" ] || fail "cache trim dropped caches below a configured threshold"
+cache_trim_with 'lots' || fail "cache trim failed with an invalid threshold"
+[ ! -s "$CACHE_TRIM_DROP" ] || fail "cache trim did not fall back to 50000 for an invalid threshold"
+assert_file_contains "$TMP_ROOT/cache-trim.output" "invalid threshold 'lots'" \
+    "cache trim did not warn about an invalid threshold"
+
+# Idle stop: the service in the machine stops it once nothing has been in use for the
+# configured minutes. Sessions (parent PID 0, any user) and the user's own processes count
+# as in use, except command lines on the ignore list and the user's systemd manager; other
+# accounts (gost) and kernel threads do not. Fixture /proc trees stand in for the machine.
+grep -qF 'systemctl enable --now aibox-dev-idle-stop.service' "$ROOT/dev-configure.sh" \
+    || fail "the machine configuration does not enable the idle stop service"
+grep -qF 'ExecStart=/usr/local/sbin/aibox-dev-idle-stop' "$ROOT/aibox-dev-idle-stop.service" \
+    || fail "the idle stop service does not run the idle stop script"
+grep -qx 'Restart=always' "$ROOT/aibox-dev-idle-stop.service" \
+    || fail "the idle stop service is not restarted when it stops"
+grep -qF 'aibox-dev-idle-stop.service' "$ROOT/Dockerfile.dev" \
+    || fail "the machine image does not enable the idle stop service"
+for dockerignore_entry in '!dev-idle-stop.sh' '!aibox-dev-idle-stop.service'; do
+    grep -qxF -- "$dockerignore_entry" "$ROOT/.dockerignore" \
+        || fail ".dockerignore keeps $dockerignore_entry out of the build context"
+done
+IDLE_FX="$TMP_ROOT/idle"
+idle_proc() {
+    # idle_proc <pid> <ppid> <uid> <argv...>
+    local pid="$1" ppid="$2" uid="$3"
+    shift 3
+    mkdir -p "$IDLE_FX/proc/$pid"
+    printf 'Name:\tx\nPPid:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "$ppid" "$uid" "$uid" "$uid" "$uid" \
+        > "$IDLE_FX/proc/$pid/status"
+    if [ $# -gt 0 ]; then printf '%s\0' "$@"; fi > "$IDLE_FX/proc/$pid/cmdline"
+}
+idle_check() {
+    AIBOX_IDLE_ETC="$IDLE_FX/etc" AIBOX_IDLE_PROC="$IDLE_FX/proc" \
+        /bin/bash "$ROOT/dev-idle-stop.sh" --check
+}
+rm -rf "$IDLE_FX"
+mkdir -p "$IDLE_FX/etc" "$IDLE_FX/state/machine"
+printf '501\n' > "$IDLE_FX/etc/host-uid"
+printf '%s\n' "$IDLE_FX/state" > "$IDLE_FX/etc/state-dir"
+idle_proc 1 0 0 /sbin/init
+idle_proc 2 0 0
+idle_proc 40 1 999 /usr/local/bin/gost -L http://127.0.0.1:8080
+idle_proc 41 1 0 /usr/local/sbin/aibox-dev-cache-trim
+idle_proc 60 1 501 /lib/systemd/systemd --user
+idle_proc 61 60 501 '(sd-pam)'
+[ "$(idle_check)" = "idle" ] || fail "idle stop counted system services or the user's systemd manager as use"
+idle_proc 70 1 501 /home/dev/.local/bin/fuliu daemon
+case "$(idle_check)" in
+    *'user process 70'*) ;;
+    *) fail "idle stop ignored a background process of the user" ;;
+esac
+printf '%s\n' '*/fuliu daemon' > "$IDLE_FX/etc/idle-ignore"
+[ "$(idle_check)" = "idle" ] || fail "idle stop did not honor its ignore list"
+idle_proc 71 70 501 claude -p 'run a task'
+case "$(idle_check)" in
+    *'user process 71'*) ;;
+    *) fail "the ignore list also exempted the children of an ignored process" ;;
+esac
+rm -rf "$IDLE_FX/proc/71"
+idle_proc 80 0 0 /usr/local/sbin/aibox-dev-tools update claude@9.9.9
+case "$(idle_check)" in
+    *'session 80'*) ;;
+    *) fail "idle stop ignored a root session started by container machine run" ;;
+esac
+rm -rf "$IDLE_FX/proc/80"
+
+# The service loop: off while the minutes file says 0, otherwise it powers off after the
+# idle time (one "minute" is one second here) and leaves a line in ~/.aibox/machine.
+idle_loop() {
+    AIBOX_IDLE_ETC="$IDLE_FX/etc" AIBOX_IDLE_PROC="$IDLE_FX/proc" AIBOX_IDLE_ACTIVITY="$IDLE_FX/activity" \
+    AIBOX_IDLE_LOCK="$IDLE_FX/lock" AIBOX_IDLE_UNIT=1 AIBOX_IDLE_INTERVAL=0.2 \
+    AIBOX_IDLE_POWEROFF="touch $IDLE_FX/poweroff" \
+        /bin/bash "$ROOT/dev-idle-stop.sh" > "$IDLE_FX/loop.output" 2>&1 &
+    idle_pid=$!
+    sleep "$1"
+    kill "$idle_pid" 2>/dev/null || true
+    wait "$idle_pid" 2>/dev/null || true
+}
+printf '0\n' > "$IDLE_FX/etc/idle-stop-minutes"
+idle_loop 1.5
+[ ! -e "$IDLE_FX/poweroff" ] || fail "idle stop powered off while it was turned off"
+idle_proc 90 0 501 bash -l
+printf '1\n' > "$IDLE_FX/etc/idle-stop-minutes"
+idle_loop 2.5
+[ ! -e "$IDLE_FX/poweroff" ] || fail "idle stop powered off while a session was open"
+rm -rf "$IDLE_FX/proc/90"
+idle_loop 4
+[ -e "$IDLE_FX/poweroff" ] || fail "idle stop did not power off an idle machine"
+assert_file_contains "$IDLE_FX/state/machine/idle-stop.log" 'stopped' \
+    "idle stop did not record the stop in ~/.aibox/machine/idle-stop.log"
 
 # Execute the dev environment wrapper with an absolute command. A custom PATH
 # must not prevent the trusted wrapper itself from starting.
@@ -1444,6 +1858,18 @@ assert_file_has_line "$DEV_LAUNCH_MARK" 'launched TZ=UTC AIBOX_DEV_LAUNCH=' \
 if AIBOX_DEV_LAUNCH="rm" /bin/bash "$ROOT/dev-shell.sh" < /dev/null > /dev/null 2>&1; then
     fail "the machine wrapper launched an arbitrary AIBOX_DEV_LAUNCH command"
 fi
+# The arguments aibox cc got after -- (captured above) reach claude verbatim.
+cat > "$DEV_LAUNCH_BIN/claude" <<'STUB'
+#!/bin/sh
+for arg in "$@"; do printf '%s\n' "$arg"; done > "$DEV_LAUNCH_MARK"
+STUB
+PATH="$DEV_LAUNCH_BIN:/usr/bin:/bin" DEV_LAUNCH_MARK="$DEV_LAUNCH_MARK" \
+AIBOX_DEV_LAUNCH="claude" AIBOX_DEV_LAUNCH_ARGS="$dev_launch_args" \
+    /bin/bash "$ROOT/dev-shell.sh" < /dev/null > "$TMP_ROOT/dev-launch-args.output" 2>&1 \
+    || fail "the machine wrapper failed to launch claude with arguments"
+printf '%s\n' --resume 'a b' '你好 "x"' "it's" > "$TMP_ROOT/dev-launch-args.expected"
+cmp -s "$TMP_ROOT/dev-launch-args.expected" "$DEV_LAUNCH_MARK" \
+    || fail "aibox cc -- arguments did not reach claude verbatim"
 
 # The user env file is imported by the unprivileged command wrapper, not by root startup.
 ENTRYPOINT_HOME="$TMP_ROOT/entrypoint-home"
@@ -1614,9 +2040,29 @@ reset_stub_files
 STUB_MACHINE_LIST="aibox-dev"
 run_fixture_command start > "$TMP_ROOT/stage-machine.output" 2>&1 || fail "start with staged helpers failed"
 for helper in dev-profile.sh dev-shell.sh dev-configure.sh dev-proxy-run.sh dev-tools.sh dev-cache-trim.sh \
-              aibox-dev-proxy.service aibox-dev-cache-trim.service; do
+              dev-idle-stop.sh aibox-dev-proxy.service aibox-dev-cache-trim.service aibox-dev-idle-stop.service; do
     cmp -s "$FIXTURE/$helper" "$STATE/machine/$helper" || fail "$helper was not staged for the machine"
 done
+[ -f "$STATE/machine/idle-ignore" ] || fail "the idle stop ignore list was not staged for the machine"
+# Unchanged helpers are left alone: replacing them (a new inode) makes the machine's virtiofs
+# report the staged file as missing for a while, and rewriting them in place lets a session
+# starting at the same moment read a half-written file.
+staged_inodes() { ls -i "$STATE/machine/dev-shell.sh" "$STATE/machine/idle-ignore"; }
+staged_inodes > "$TMP_ROOT/stage-inodes.before"
+touch -t 200001010000 "$STATE/machine/dev-shell.sh"
+reset_stub_files
+run_fixture_command start > "$TMP_ROOT/stage-machine-again.output" 2>&1 || fail "a second start with staged helpers failed"
+staged_inodes > "$TMP_ROOT/stage-inodes.after"
+cmp -s "$TMP_ROOT/stage-inodes.before" "$TMP_ROOT/stage-inodes.after" \
+    || fail "staging replaced unchanged helper files"
+[ -z "$(find "$STATE/machine/dev-shell.sh" -newer "$TMP_ROOT/stage-inodes.before")" ] \
+    || fail "staging rewrote an unchanged helper file"
+grep -qF 'mv -f "$3.aibox-new" "$3"' "$FIXTURE/ai-box" \
+    || fail "the root step can leave a helper missing when its source cannot be read"
+assert_file_contains "$STUB_CALLS" '/usr/local/sbin/aibox-dev-idle-stop' \
+    "the root step does not install the idle stop script"
+assert_file_contains "$STUB_CALLS" 'try-restart aibox-dev-idle-stop.service' \
+    "the root step does not restart the running idle stop service after an update"
 cmp -s "$FIXTURE/computer-use/aibox-mac-mcp" "$STATE/machine/aibox-mac-mcp" \
     || fail "the aibox cu relay was not staged for the machine"
 assert_file_contains "$STUB_CALLS" '/usr/local/bin/aibox-mac-mcp' \
@@ -1991,7 +2437,7 @@ run_setup() (
     export PATH="$SETUP_BIN:$HOST_STUB_PATH"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     export SETUP_CURL_CODE SETUP_CURL_BODY SETUP_CURL_STDIN
     unset AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
     unset FIXED_SOCKS_HOST FIXED_SOCKS_PORT FIXED_SOCKS_USER FIXED_SOCKS_PASS
@@ -2002,12 +2448,18 @@ run_setup() (
 setup_conf_values() (
     set +u
     AIBOX_ENV_VARS=()
+    AIBOX_DEV_IDLE_IGNORE=()
     . "$SETUP_HOME/.aibox/aibox.conf"
     printf 'PROXY=%s\n' "$AIBOX_PROXY"
     printf 'TZ=%s\n' "$AIBOX_TZ"
     printf 'LANG=%s\n' "$AIBOX_LANG"
     printf 'MEMORY=%s\n' "$AIBOX_MEMORY"
     printf 'CPUS=%s\n' "$AIBOX_CPUS"
+    printf 'IDLE=%s\n' "$AIBOX_DEV_IDLE_STOP"
+    printf 'TRIM=%s\n' "$AIBOX_CACHE_TRIM_THRESHOLD"
+    for setup_entry in "${AIBOX_DEV_IDLE_IGNORE[@]}"; do
+        printf 'IGNORE=%s\n' "$setup_entry"
+    done
     for setup_entry in "${AIBOX_ENV_VARS[@]}"; do
         printf 'ENV=%s\n' "$setup_entry"
     done
@@ -2049,6 +2501,7 @@ printf '%s\n' \
     '7' 'xx_XX.UTF-8' 'zh_CN.UTF-8' \
     '5' '8GB' '32G' '12g' \
     '6' 'x' '16' '4' \
+    'y' \
     '2' "$SETUP_KEY_INPUT" 'ftp://nope' '' '' \
     'y' \
     'n' 'n' \
@@ -2069,7 +2522,7 @@ assert_file_has_line "$SETUP_HOME/.zshrc" "source '$SETUP_FIXTURE_REAL/ai-box-co
 [ "$(file_mode_of "$SETUP_HOME/.aibox/aibox.conf")" = "600" ] || fail "aibox.conf is not mode 600"
 bash -n "$SETUP_HOME/.aibox/aibox.conf" || fail "generated aibox.conf has a syntax error"
 printf '%s\n' \
-    "PROXY=$SETUP_PROXY_EXPECTED" 'TZ=UTC' 'LANG=zh_CN.UTF-8' 'MEMORY=12G' 'CPUS=4' \
+    "PROXY=$SETUP_PROXY_EXPECTED" 'TZ=UTC' 'LANG=zh_CN.UTF-8' 'MEMORY=12G' 'CPUS=4' 'IDLE=30' 'TRIM=' \
     "ENV=ANTHROPIC_API_KEY=$SETUP_KEY_EXPECTED" > "$TMP_ROOT/setup-first.expected"
 setup_conf_values > "$TMP_ROOT/setup-first.actual" || fail "generated aibox.conf cannot be sourced"
 cmp -s "$TMP_ROOT/setup-first.expected" "$TMP_ROOT/setup-first.actual" \
@@ -2092,7 +2545,7 @@ reset_stub_files
     export HOME="$SETUP_HOME" PATH="$HOST_STUB_PATH" TMPDIR="$RUN_TMP"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     unset AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
     "$SETUP_FIXTURE/ai-box" tmp "$PROJECT"
 ) > "$TMP_ROOT/setup-launch.output" 2>&1 || fail "ai-box rejected the generated aibox.conf"
@@ -2123,6 +2576,9 @@ fi
 reset_stub_files
 STUB_MACHINE_LIST="aibox-dev"
 printf '%s\n' "AIBOX_ENV_VARS+=('CUSTOM_KEEP=kept value')" >> "$SETUP_HOME/.aibox/aibox.conf"
+# Settings the wizard does not ask about must survive a rewrite.
+printf '%s\n' 'AIBOX_CACHE_TRIM_THRESHOLD="12345"' "AIBOX_DEV_IDLE_IGNORE+=('*/keep me --daemon')" \
+    >> "$SETUP_HOME/.aibox/aibox.conf"
 chmod 644 "$SETUP_HOME/.aibox/aibox.conf"
 # The proxy changes to plain socks5://; the probe must still let the proxy resolve names
 # (as gost does in the container) and must not count a 404 from elsewhere as connected.
@@ -2133,6 +2589,7 @@ printf '%s\n' \
     '' \
     '' \
     '4' '' \
+    '' \
     '' '' 'https://relay.example.invalid/api' '' \
     '' \
     'y' \
@@ -2141,7 +2598,8 @@ printf '%s\n' \
       run_setup > "$TMP_ROOT/setup-third.output" 2>&1 && setup_status=0 || setup_status=$?
 [ "$setup_status" -eq 1 ] || fail "third setup run should still report gost (status $setup_status)"
 printf '%s\n' \
-    "PROXY=$SETUP_PROXY_SOCKS5" 'TZ=UTC' 'LANG=zh_CN.UTF-8' 'MEMORY=16G' 'CPUS=4' \
+    "PROXY=$SETUP_PROXY_SOCKS5" 'TZ=UTC' 'LANG=zh_CN.UTF-8' 'MEMORY=16G' 'CPUS=4' 'IDLE=30' 'TRIM=12345' \
+    'IGNORE=*/keep me --daemon' \
     'ENV=CUSTOM_KEEP=kept value' \
     "ENV=ANTHROPIC_API_KEY=$SETUP_KEY_EXPECTED" \
     'ENV=ANTHROPIC_BASE_URL=https://relay.example.invalid/api' > "$TMP_ROOT/setup-third.expected"
@@ -2172,13 +2630,14 @@ printf '%s\n' \
     '1' \
     '1' \
     '1' '1' \
+    'n' \
     '1' '' \
     'y' \
     'n' 'n' \
     | run_setup > "$TMP_ROOT/setup-fourth.output" 2>&1 \
     || fail "setup should be complete after switching to direct mode"
-printf '%s\n' 'PROXY=' 'TZ=' 'LANG=' 'MEMORY=' 'CPUS=' 'ENV=CUSTOM_KEEP=kept value' \
-    > "$TMP_ROOT/setup-fourth.expected"
+printf '%s\n' 'PROXY=' 'TZ=' 'LANG=' 'MEMORY=' 'CPUS=' 'IDLE=' 'TRIM=12345' 'IGNORE=*/keep me --daemon' \
+    'ENV=CUSTOM_KEEP=kept value' > "$TMP_ROOT/setup-fourth.expected"
 setup_conf_values > "$TMP_ROOT/setup-fourth.actual" || fail "direct-mode aibox.conf cannot be sourced"
 cmp -s "$TMP_ROOT/setup-fourth.expected" "$TMP_ROOT/setup-fourth.actual" \
     || fail "switching to account login did not drop only the managed keys"
@@ -2227,7 +2686,7 @@ printf '%s\n' 'y' 'y' 'n' 'n' 'n' | (
     export PATH="$SETUP_HOME/.local/bin:$BREW/bin:$SETUP_BIN:$HOST_STUB_PATH"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     unset AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
     "$BREW_LIBEXEC/setup.sh"
 ) > "$TMP_ROOT/setup-brew.output" 2>&1 || { cat "$TMP_ROOT/setup-brew.output" >&2; fail "the wizard on a Homebrew install reported pending steps"; }
@@ -2248,7 +2707,7 @@ reset_stub_files
     export HOME="$TEST_HOME" PATH="$HOST_STUB_PATH" TMPDIR="$RUN_TMP"
     export STUB_ARGS STUB_CALLED STUB_ENV_COPY STUB_ENV_PATH STUB_ENV_MODE STUB_HOST_ENV
     export STUB_CALLS STUB_ENV_LOG STUB_LS_RUNNING STUB_LS_ALL STUB_MACHINE_LIST STUB_MACHINE_LIST_FAIL STUB_IMAGE_PRESENT
-    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT
+    export STUB_MACHINE_INSPECT_JSON STUB_MACHINE_INSPECT_FAIL STUB_DEV_SYSTEMD_FAIL STUB_MACHINE_HOME STUB_MACHINE_BUSY STUB_CONTAINER_VERSION STUB_BUILD_CONTEXT STUB_MAXFILES
     unset AIBOX_PROXY AIBOX_TZ AIBOX_LANG AIBOX_MEMORY AIBOX_CPUS
     "$BREW/bin/aibox" tmp build && "$BREW/bin/aibox" tmp version && "$BREW/bin/aibox" tmp "$PROJECT"
 ) > "$TMP_ROOT/brew-readonly.output" 2>&1 || { chmod -R u+w "$BREW_LIBEXEC"; fail "a read-only Homebrew install failed to build or launch"; }

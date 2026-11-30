@@ -720,20 +720,38 @@ CUR_TZ=""
 CUR_LANG=""
 CUR_MEMORY=""
 CUR_CPUS=""
+CUR_IDLE=""
 CUR_ENV=()
 CONF_WRITTEN=0
 
-# 在子 shell 里 source 配置,以 NUL 分隔输出:代理、时区、语言、内存、CPU、AIBOX_ENV_VARS 项数及各项。
-# 与 ai-box 一样直接 source —— aibox.conf 本来就会在每次启动时被 source。
+# 在子 shell 里 source 配置,以 NUL 分隔输出:代理、时区、语言、内存、CPU、空闲自动停止、
+# AIBOX_ENV_VARS 项数及各项。与 ai-box 一样直接 source —— aibox.conf 本来就会在每次启动时被 source。
 conf_dump() {
     (
         set +eu
-        AIBOX_PROXY=""; AIBOX_TZ=""; AIBOX_LANG=""; AIBOX_MEMORY=""; AIBOX_CPUS=""; AIBOX_ENV_VARS=()
+        AIBOX_PROXY=""; AIBOX_TZ=""; AIBOX_LANG=""; AIBOX_MEMORY=""; AIBOX_CPUS=""; AIBOX_DEV_IDLE_STOP=""
+        AIBOX_ENV_VARS=()
         # shellcheck disable=SC1090
         source "$1" >/dev/null 2>&1 </dev/null
         printf '%s\0' "$AIBOX_PROXY" "$AIBOX_TZ" "$AIBOX_LANG" "$AIBOX_MEMORY" "$AIBOX_CPUS" \
-            "${#AIBOX_ENV_VARS[@]}"
+            "$AIBOX_DEV_IDLE_STOP" "${#AIBOX_ENV_VARS[@]}"
         for entry in "${AIBOX_ENV_VARS[@]}"; do
+            printf '%s\0' "$entry"
+        done
+    )
+}
+
+# 向导不问、但要原样带到新文件的设置,以 NUL 分隔输出:Mac 应用控制端口、缓存释放阈值、
+# systemd 用户实例、AIBOX_DEV_IDLE_IGNORE 项数及各项
+conf_dump_kept() {
+    (
+        set +eu
+        AIBOX_CU_PORT=""; AIBOX_CACHE_TRIM_THRESHOLD=""; AIBOX_DEV_USER_SERVICES=""; AIBOX_DEV_IDLE_IGNORE=()
+        # shellcheck disable=SC1090
+        [[ ! -f "$1" ]] || source "$1" >/dev/null 2>&1 </dev/null
+        printf '%s\0' "$AIBOX_CU_PORT" "$AIBOX_CACHE_TRIM_THRESHOLD" "$AIBOX_DEV_USER_SERVICES" \
+            "${#AIBOX_DEV_IDLE_IGNORE[@]}"
+        for entry in "${AIBOX_DEV_IDLE_IGNORE[@]}"; do
             printf '%s\0' "$entry"
         done
     )
@@ -741,7 +759,7 @@ conf_dump() {
 
 conf_load() {
     local item i=0
-    CUR_PROXY=""; CUR_TZ=""; CUR_LANG=""; CUR_MEMORY=""; CUR_CPUS=""; CUR_ENV=()
+    CUR_PROXY=""; CUR_TZ=""; CUR_LANG=""; CUR_MEMORY=""; CUR_CPUS=""; CUR_IDLE=""; CUR_ENV=()
     [[ -f "$CONF" ]] || return 0
     while IFS= read -r -d '' item; do
         case "$i" in
@@ -750,11 +768,21 @@ conf_load() {
             2) CUR_LANG="$item" ;;
             3) CUR_MEMORY="$item" ;;
             4) CUR_CPUS="$item" ;;
-            5) ;;
+            5) CUR_IDLE="$item" ;;
+            6) ;;
             *) CUR_ENV+=("$item") ;;
         esac
         i=$((i + 1))
     done < <(conf_dump "$CONF")
+}
+
+# 空闲自动停止的显示文字:空 / 0 / off = 关闭,on = 30 分钟
+idle_label() {
+    case "$1" in
+        ""|0|off) printf '关闭' ;;
+        on)       printf '空闲 30 分钟后停止长期容器' ;;
+        *)        printf '空闲 %s 分钟后停止长期容器' "$1" ;;
+    esac
 }
 
 # env_find <NAME> [项...]:在给出的 NAME=value 项里查找,值写入 REPLY_VALUE
@@ -791,6 +819,7 @@ conf_show() {
     info "时区    : ${CUR_TZ:-跟随宿主机}"
     info "语言    : ${CUR_LANG:-跟随宿主机}"
     info "资源    : $(res_label "$CUR_MEMORY" "$CUR_CPUS")"
+    info "空闲停止: $(idle_label "$CUR_IDLE")"
     info "环境变量: $(env_names "${CUR_ENV[@]+"${CUR_ENV[@]}"}")"
 }
 
@@ -982,12 +1011,20 @@ env_ask() {
 }
 
 conf_write() {
-    local proxy="$1" tz="$2" lang="$3" memory="$4" cpus="$5" env_block="" entry backup="" cu_port=""
-    # 向导不问 Mac 应用控制的端口;原文件里手动设过的值原样带到新文件
-    if [[ -f "$CONF" ]]; then
-        # shellcheck disable=SC1090
-        cu_port="$( (AIBOX_CU_PORT=""; source "$CONF" >/dev/null 2>&1; printf '%s' "${AIBOX_CU_PORT:-}") || true)"
-    fi
+    local proxy="$1" tz="$2" lang="$3" memory="$4" cpus="$5" idle="$6" env_block="" entry backup=""
+    local cu_port="" trim="" user_services="" ignore_block="" item i=0
+    # 向导不问的设置(Mac 应用控制的端口、缓存释放阈值、systemd 用户实例、空闲停止的豁免名单):
+    # 原文件里手动设过的值原样带到新文件
+    while IFS= read -r -d '' item; do
+        case "$i" in
+            0) cu_port="$item" ;;
+            1) trim="$item" ;;
+            2) user_services="$item" ;;
+            3) ;;
+            *) ignore_block="$ignore_block  $(sq "$item")"$'\n' ;;
+        esac
+        i=$((i + 1))
+    done < <(conf_dump_kept "$CONF")
     for entry in "${NEW_ENV[@]+"${NEW_ENV[@]}"}"; do
         env_block="$env_block  $(sq "$entry")"$'\n'
     done
@@ -1001,7 +1038,8 @@ conf_write() {
             "$(date '+%Y-%m-%d %H:%M')"
         W_PROXY="$(sq "$proxy")" W_TZ="$(sq "$tz")" W_LANG="$(sq "$lang")" \
         W_MEMORY="$(sq "$memory")" W_CPUS="$(sq "$cpus")" W_ENV="$env_block" \
-        W_CU_PORT="$(sq "$cu_port")" \
+        W_CU_PORT="$(sq "$cu_port")" W_IDLE="$(sq "$idle")" W_TRIM="$(sq "$trim")" \
+        W_USER_SERVICES="$(sq "$user_services")" W_IGNORE="$ignore_block" \
             awk '
                 /^AIBOX_PROXY=/      { print "AIBOX_PROXY=" ENVIRON["W_PROXY"]; next }
                 /^AIBOX_TZ=/         { print "AIBOX_TZ=" ENVIRON["W_TZ"]; next }
@@ -1009,6 +1047,11 @@ conf_write() {
                 /^AIBOX_MEMORY=/     { print "AIBOX_MEMORY=" ENVIRON["W_MEMORY"]; next }
                 /^AIBOX_CPUS=/       { print "AIBOX_CPUS=" ENVIRON["W_CPUS"]; next }
                 /^AIBOX_CU_PORT=/    { print "AIBOX_CU_PORT=" ENVIRON["W_CU_PORT"]; next }
+                /^AIBOX_DEV_IDLE_STOP=/ { print "AIBOX_DEV_IDLE_STOP=" ENVIRON["W_IDLE"]; next }
+                /^AIBOX_DEV_USER_SERVICES=/ { print "AIBOX_DEV_USER_SERVICES=" ENVIRON["W_USER_SERVICES"]; next }
+                /^AIBOX_CACHE_TRIM_THRESHOLD=/ { print "AIBOX_CACHE_TRIM_THRESHOLD=" ENVIRON["W_TRIM"]; next }
+                /^AIBOX_DEV_IDLE_IGNORE=\(/ { in_ignore = 1 }
+                in_ignore && /^\)/   { printf "%s", ENVIRON["W_IGNORE"]; in_ignore = 0 }
                 /^AIBOX_ENV_VARS=\(/ { in_env = 1 }
                 in_env && /^\)/      { printf "%s", ENVIRON["W_ENV"]; in_env = 0 }
                 { print }
@@ -1018,14 +1061,17 @@ conf_write() {
     # 回读校验:按 ai-box 的方式 source 新文件,取到的值必须与输入逐字一致
     setup_tmp
     {
-        printf '%s\0' "$proxy" "$tz" "$lang" "$memory" "$cpus" "${#NEW_ENV[@]}"
+        printf '%s\0' "$proxy" "$tz" "$lang" "$memory" "$cpus" "$idle" "${#NEW_ENV[@]}"
         for entry in "${NEW_ENV[@]+"${NEW_ENV[@]}"}"; do
             printf '%s\0' "$entry"
         done
     } > "$SETUP_TMP/conf.expected"
     conf_dump "$CONF_TMP" > "$SETUP_TMP/conf.actual"
+    conf_dump_kept "$CONF" > "$SETUP_TMP/conf-kept.expected"
+    conf_dump_kept "$CONF_TMP" > "$SETUP_TMP/conf-kept.actual"
     if ! bash -n "$CONF_TMP" 2>/dev/null \
-       || ! cmp -s "$SETUP_TMP/conf.expected" "$SETUP_TMP/conf.actual"; then
+       || ! cmp -s "$SETUP_TMP/conf.expected" "$SETUP_TMP/conf.actual" \
+       || ! cmp -s "$SETUP_TMP/conf-kept.expected" "$SETUP_TMP/conf-kept.actual"; then
         bad "生成的配置回读校验失败,没有写入。"
         pending "创建 aibox.conf:cp aibox.conf.example aibox.conf 后手动编辑"
         return 0
@@ -1093,6 +1139,24 @@ res_ask() {
     REPLY_CPUS="$REPLY_PICK"
 }
 
+# 长期容器空闲自动停止:默认关闭;已开启时默认保持原来的分钟数
+idle_ask() {
+    local cur_min="" def=N
+    case "$CUR_IDLE" in
+        ""|0|off) ;;
+        on) cur_min=30 ;;
+        *)  [[ ! "$CUR_IDLE" =~ ^[1-9][0-9]*$ ]] || cur_min="$CUR_IDLE" ;;
+    esac
+    [[ -z "$cur_min" ]] || def=Y
+    info "长期容器没有会话、也没有你的后台程序时算空闲;自动停止后释放内存和宿主机文件句柄,"
+    info "下次运行 aibox 时自动拉起。开着的终端、tmux、后台常驻程序都算在用,不会被停掉。"
+    if ui_yn "长期容器空闲 ${cur_min:-30} 分钟后自动停止?" "$def"; then
+        REPLY_IDLE="${cur_min:-30}"
+    else
+        REPLY_IDLE=""
+    fi
+}
+
 # res_sync <内存> <CPU>:资源有改动且长期容器已存在时,询问是否用 aibox set 同步过去
 res_sync() {
     local memory="$1" cpus="$2" args=()
@@ -1114,7 +1178,7 @@ res_sync() {
 }
 
 conf_wizard() {
-    local proxy="" tz="" lang="" memory="" cpus="" choice def legacy host_tz host_lang entry removed=""
+    local proxy="" tz="" lang="" memory="" cpus="" idle="" choice def legacy host_tz host_lang entry removed=""
 
     part "① 网络代理"
     legacy="$(legacy_proxy)"
@@ -1166,6 +1230,8 @@ conf_wizard() {
     res_ask
     memory="$REPLY_MEMORY"
     cpus="$REPLY_CPUS"
+    idle_ask
+    idle="$REPLY_IDLE"
 
     part "⑤ Claude Code / Codex 认证"
     info "账号登录的状态保存在 ~/.aibox/,长期容器和临时容器共用,长期有效;"
@@ -1204,6 +1270,7 @@ conf_wizard() {
     info "  时区    : ${tz:-跟随宿主机}"
     info "  语言    : ${lang:-跟随宿主机}"
     info "  资源    : $(res_label "$memory" "$cpus")"
+    info "  空闲停止: $(idle_label "$idle")"
     info "  环境变量: $(env_names "${NEW_ENV[@]+"${NEW_ENV[@]}"}")"
     if [[ -f "$CONF" ]]; then
         info "原文件会先备份;其中手写的注释和其他 shell 代码不会带到新文件。"
@@ -1212,7 +1279,7 @@ conf_wizard() {
         info "没有写入,配置保持不变。"
         return 0
     fi
-    conf_write "$proxy" "$tz" "$lang" "$memory" "$cpus"
+    conf_write "$proxy" "$tz" "$lang" "$memory" "$cpus" "$idle"
     (( ! CONF_WRITTEN )) || res_sync "$memory" "$cpus"
 }
 

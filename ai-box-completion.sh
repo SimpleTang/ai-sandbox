@@ -9,6 +9,7 @@
 #   aibox tmp <TAB>        -> 补全临时容器的子命令(cc/codex/list/enter/stop ...)
 #   aibox tmp enter <TAB>  -> 补全「正在运行的临时容器名」和「项目名」
 #   aibox update <TAB>     -> 补全 cc / codex
+#   aibox exec -C <TAB>    -> 补全目录(aibox migrate --from <TAB> 同理)
 #
 # 说明:补全候选来自 `container ls -q`(只列运行中的),和 aibox tmp enter 的匹配口径一致;
 #       项目名由容器名 aibox-<项目>-<6位时间戳>-<进程号> 反推。enter 也支持纯数字编号,那个太短、
@@ -63,6 +64,10 @@ _aibox_complete() {
         cu)     COMPREPLY=( $(compgen -W "install status doctor apps allow revoke off on update restart uninstall" -- "$cur") ) ;;
         build)  COMPREPLY=( $(compgen -W "--no-cache" -- "$cur") ) ;;
         setup)  COMPREPLY=( $(compgen -W "--check" -- "$cur") ) ;;
+        migrate) COMPREPLY=( $(compgen -W "--from" -- "$cur") ) ;;
+        # aibox exec -C <目录> / aibox migrate --from <旧程序目录>:补全目录
+        -C|--from) COMPREPLY=( $(compgen -d -- "$cur") ) ;;
+        exec)   [[ "$COMP_CWORD" -eq 2 ]] && COMPREPLY=( $(compgen -W "-C" -- "$cur") ) || COMPREPLY=() ;;
         *)      COMPREPLY=() ;;
     esac
     return 0

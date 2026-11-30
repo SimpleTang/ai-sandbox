@@ -181,7 +181,7 @@ chmod 600 ~/.aibox/aibox.conf
 | `aibox.conf` | 运行期配置，`aibox setup` 生成，权限 `600` |
 | `third_party/` | 可选的 `gost`（见「可选的 third_party 组件」） |
 | `versions.env` | `aibox tmp update` 确认升级过的 CLI 版本（见「更新」） |
-| `machine/` | 每次启动长期容器前暂存的辅助脚本，由启动器自动维护 |
+| `machine/` | 每次启动长期容器前暂存的辅助脚本，由启动器自动维护；空闲自动停止的记录 `idle-stop.log` 也在这里 |
 | `clipboard/` | `aibox clip install` 复制过来的剪贴板监听脚本 |
 | `cu/` | Mac 应用控制的网关 token、端点和「总是允许」的应用清单（见「Mac 应用控制」） |
 | `.migrated`、`legacy/` | 旧版登录状态迁移的完成标记与备份（见「认证」） |
@@ -203,6 +203,11 @@ AIBOX_TZ=""     # 空值跟随宿主机时区
 AIBOX_LANG=""   # 空值跟随宿主机 LANG
 AIBOX_MEMORY="" # 容器内存，如 16G；空值为 8192M
 AIBOX_CPUS=""   # 容器 CPU 核数；空值由 container 决定
+AIBOX_DEV_IDLE_STOP=""        # 长期容器空闲多少分钟后自动停止；空值或 0 为关闭，on 为 30
+AIBOX_DEV_IDLE_IGNORE=(       # 判断空闲时不算数的后台程序（命令行通配模式）
+)
+AIBOX_DEV_USER_SERVICES=""    # on：长期容器开机时启动 systemd 用户实例（实验性）
+AIBOX_CACHE_TRIM_THRESHOLD="" # 长期容器缓存释放阈值；空值按宿主 kern.maxfiles 自动取值
 AIBOX_ENV_VARS=( # 传入容器的自定义环境变量
   'EXAMPLE_NAME=value with spaces'
 )
@@ -217,6 +222,9 @@ AIBOX_ENV_VARS=( # 传入容器的自定义环境变量
 | `AIBOX_LANG` | 非空环境变量 > 非空 `aibox.conf` > 宿主机 `LANG` > 镜像默认 `C.UTF-8` |
 | `AIBOX_MEMORY` | 非空环境变量 > 非空 `aibox.conf` > `8192M` |
 | `AIBOX_CPUS` | 非空环境变量 > 非空 `aibox.conf` > container 默认（临时容器 4 核，长期容器为宿主核数的一半） |
+| `AIBOX_DEV_IDLE_STOP` | 非空环境变量 > 非空 `aibox.conf` > 关闭 |
+| `AIBOX_DEV_USER_SERVICES` | 非空环境变量 > 非空 `aibox.conf` > 关闭 |
+| `AIBOX_CACHE_TRIM_THRESHOLD` | 非空环境变量 > 非空 `aibox.conf` > 宿主 `kern.maxfiles` 的 1/10，限定在 10000～50000 |
 
 例如 `AIBOX_TZ=UTC aibox` 只覆盖本次运行。脚本只把“非空环境变量”视为覆盖值，因此 `AIBOX_PROXY="" aibox` 不能清除配置文件中的非空代理；要切回直连，请把 `aibox.conf` 中的 `AIBOX_PROXY` 设为空。时区和语言同理，空值表示继续向后回退，而不是强制空值。
 
@@ -228,6 +236,32 @@ AIBOX_ENV_VARS=( # 传入容器的自定义环境变量
 - 长期容器只在首次创建时使用它们；之后资源保存在长期容器自身的配置里，用 `aibox set memory=16G cpus=6` 调整，`aibox restart` 后生效。`aibox setup` 修改资源时会顺带询问是否同步。`aibox status` 同时显示配置里的值和长期容器的实际值。
 - 内存必须带单位 `M` 或 `G`（如 `8G`、`4096M`），CPU 为正整数；格式不对时 `aibox` 直接报错，不启动容器。Mac 按需给虚拟机分配内存，设大一些不会立刻占满宿主机内存。
 - Apple container 的虚拟机里 `nproc` 会比设置的核数多 1（例如 `--cpus 2` 时显示 3），这是 container 自身的行为。
+
+### 长期容器的可选功能
+
+这几项只作用于长期容器，每次启动时由启动器写进机内的 `/etc/aibox/`，`aibox status` 显示当前取值。
+
+**空闲自动停止**（`AIBOX_DEV_IDLE_STOP`，默认关闭）：设为 `on`（30 分钟）或分钟数后，长期容器连续空闲这么久就自动停止，释放它占用的内存和宿主机文件句柄；下次运行 `aibox`、`aibox cc`、`aibox exec` 等命令时自动拉起。安装向导第 5 步的资源一节也可以开启。判断规则偏保守，下面任何一条成立都算「在用」：
+
+- 有会话：`aibox`、`aibox cc` / `codex`、`aibox exec`、`aibox update` 等经 `container machine run` 进入的进程，开着但闲置的终端也算；
+- 机内有你的进程：tmux、`nohup` 起的任务、后台常驻程序等，会话退出后还在运行的都算；
+- 刚有启动器同步过（时间不到设定的分钟数）。
+
+`AIBOX_DEV_IDLE_IGNORE` 是一个 Bash 数组，每项是一个 shell 通配模式，与进程的完整命令行（`ps -o args` 的样子）比较，匹配上的进程不算在用。适合常驻但可以随长期容器一起停掉的程序：
+
+```bash
+AIBOX_DEV_IDLE_IGNORE=(
+  '*/my-agent --daemon'
+)
+```
+
+名单只豁免匹配到的进程本身，它拉起的子进程（例如替它干活的 claude）照常算在用。被豁免的程序会随长期容器一起停止，下次拉起时不会自己回来，除非它由下面的 systemd 用户实例托管。你自己用 `sudo systemctl` 装的系统服务（数据库等）不参与判断，也会随长期容器一起停止。每次自动停止会在 `~/.aibox/machine/idle-stop.log` 记一行；机内用 `sudo journalctl -u aibox-dev-idle-stop` 查看服务日志。
+
+**systemd 用户实例**（`AIBOX_DEV_USER_SERVICES=on`，实验性）：启动器对机内用户执行 `loginctl enable-linger`，并给 `user@.service` 补一个设置 `XDG_RUNTIME_DIR` 的 drop-in（镜像里没有 `pam_systemd`，缺了它用户实例起不来），长期容器一开机就启动你的 systemd 用户实例，用 `systemctl --user` 托管的程序随长期容器自动启动；配合空闲自动停止，被停掉的常驻程序下次拉起时自动恢复。用户实例本身不算「在用」；它托管的程序是否算，仍然只看 `AIBOX_DEV_IDLE_IGNORE`。改回关闭不会自动停掉已托管的服务，需要时在长期容器里运行 `sudo loginctl disable-linger "$USER"`。
+
+**缓存释放阈值**（`AIBOX_CACHE_TRIM_THRESHOLD`）：长期容器缓存的宿主文件超过这个数就释放（原因见「排障」中句柄耗尽一行）。默认取宿主 `kern.maxfiles` 的 1/10，限定在 10000～50000：上限 491520 的 Mac 约 4.9 万，18 万左右的 Mac 约 1.8 万。一台 Mac 上有多台长期容器（例如几个 macOS 用户各开一台）时，各台的阈值加上突发遍历的余量不应超过整机上限，必要时手动调低。
+
+### 自定义环境变量
 
 `AIBOX_ENV_VARS` 只从 `aibox.conf` 读取。它是在文件中声明的 Bash 数组，每项为一个完整的 `NAME=value`：
 
@@ -241,7 +275,7 @@ AIBOX_ENV_VARS=(
 
 名称必须匹配 `[A-Za-z_][A-Za-z0-9_]*`，且不能以内部保留的 `AIBOX_` 开头。`ai-box` 按每项的第一个 `=` 拆分名称和值，因此值可以为空、包含空格或继续包含等号，但必须保持单行；包含回车（CR）或换行（LF）的值会被拒绝。数组遵循 Bash 的引号和展开语义：单引号内容按字面量读取，双引号中的变量、命令替换等会在 `source` 配置时展开；秘密通常应使用单引号，避免意外展开。
 
-自定义值不会出现在 `container` CLI 的命令行参数中，也不会导出到宿主机 `ai-box` 进程环境，因此自定义 `PATH`、`HOME` 等名称不会改变宿主启动器的环境。启动器会把值短暂写入宿主机上权限为 `0600` 的临时 env-file：临时容器只读挂载该文件，入口脚本降权到 `node` 后再导出；长期容器则通过 `machine run --env-file` 只注入普通用户登录进程。长期容器的 root 系统配置步骤使用另一份文件，其中只有有效的 `AIBOX_PROXY`、`AIBOX_TZ`、登录状态目录和辅助脚本暂存目录 `~/.aibox/machine`，用于同步辅助脚本、刷新代理服务及系统时区，不会接触自定义 `PATH`、`LD_PRELOAD` 或 `BASH_ENV`。文件会在正常退出或收到常见终止信号时清理；系统崩溃或强制 `SIGKILL` 仍可能留下临时文件。值最终会作为环境变量对用户进程可见，所以这不构成秘密隔离。`ai-box` 不再隐式透传宿主机环境中的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 或其他 API key；需要传入的每个变量都必须显式列入 `AIBOX_ENV_VARS`。
+自定义值不会出现在 `container` CLI 的命令行参数中，也不会导出到宿主机 `ai-box` 进程环境，因此自定义 `PATH`、`HOME` 等名称不会改变宿主启动器的环境。启动器会把值短暂写入宿主机上权限为 `0600` 的临时 env-file：临时容器只读挂载该文件，入口脚本降权到 `node` 后再导出；长期容器则通过 `machine run --env-file` 只注入普通用户登录进程。长期容器的 root 系统配置步骤使用另一份文件，其中只有有效的 `AIBOX_PROXY`、`AIBOX_TZ`、登录状态目录、辅助脚本暂存目录 `~/.aibox/machine` 和上面几项长期容器的可选功能，用于同步辅助脚本、刷新代理服务及系统时区，不会接触自定义 `PATH`、`LD_PRELOAD` 或 `BASH_ENV`。文件会在正常退出或收到常见终止信号时清理；系统崩溃或强制 `SIGKILL` 仍可能留下临时文件。值最终会作为环境变量对用户进程可见，所以这不构成秘密隔离。`ai-box` 不再隐式透传宿主机环境中的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 或其他 API key；需要传入的每个变量都必须显式列入 `AIBOX_ENV_VARS`。
 
 重要：`ai-box` 会在宿主机上通过 `source` 执行 `aibox.conf`，该文件具有执行当前用户任意命令的能力。只使用自己创建且已检查过的配置文件，不要直接采用不可信来源的配置。
 
@@ -329,6 +363,13 @@ Claude 按工作目录的绝对路径区分项目状态：临时容器里是 `/w
 
 迁移完成后写入 `~/.aibox/.migrated`，以后不再询问。确认新环境无误后，可以自行删除上述备份。
 
+自动检查只看当前程序目录下的 `creds/`。程序换了位置时（例如从 git 克隆改用 Homebrew，或重新克隆到别处），用 `aibox migrate --from <旧程序目录>` 从旧目录复制 `creds/claude`、`creds/codex`、`aibox.conf` 和 `third_party/gost`：
+
+- 只复制，不移动、不修改旧目录，旧版仍可照常使用，方便回滚；
+- `~/.aibox` 里已有的 Claude / Codex 状态先挪到 `<名字>.before-migrate-<时间>`；
+- `~/.aibox/aibox.conf` 已存在时不覆盖，旧配置另存为 `aibox.conf.from-<时间>`，由你手动合并；已有的 `gost` 也不替换；
+- 显式执行，不看 `.migrated` 标记，完成后更新它。
+
 长期容器使用同一份 `aibox.conf`：启动器会按它刷新机内的系统时区和本地代理服务，并把时区、语言及 `AIBOX_ENV_VARS` 注入每次登录会话。
 
 ## 安全与信任边界
@@ -366,11 +407,11 @@ aibox setup --check                   # 只检查各步骤状态，不做任何�
 
 # 长期容器（默认；固定名称 aibox-dev，不绑定单个项目）
 aibox [/path]                         # 创建/启动并进入 shell，工作目录默认为当前目录；exit 只退出 shell
-aibox cc [/path]                      # 进入并启动 Claude Code；cc 也可写作 claude
-aibox codex [/path]                   # 进入并启动 Codex CLI
+aibox cc [/path] [-- 参数...]         # 进入并启动 Claude Code；cc 也可写作 claude；-- 之后的参数交给 claude
+aibox codex [/path] [-- 参数...]      # 进入并启动 Codex CLI
 aibox start                           # 创建/启动并刷新代理，不进入 shell
 aibox restart                         # 重启并刷新代理服务
-aibox exec <command> [args...]        # 以普通用户在长期容器内执行命令
+aibox exec [-C 目录] <command> [args...]  # 以普通用户在长期容器内执行命令，工作目录为当前目录
 aibox update [cc|codex]               # 检查机内 CLI 新版，确认后更新
 aibox rollback cc|codex               # 换回更新前的上一版
 aibox version [cc|codex]              # 查看机内实际安装的 CLI 版本
@@ -379,12 +420,13 @@ aibox stop                            # 停止，保留系统盘
 aibox logs [-f]                       # 查看日志
 aibox delete                          # 确认后删除长期容器及系统盘；别名 rm
 aibox migrate                         # 把旧版的登录状态和配置迁移到 ~/.aibox（首次启动时也会自动检查）
+aibox migrate --from <旧程序目录>     # 从别处的旧安装复制 creds/、aibox.conf 等，不改动旧目录
 aibox build [--no-cache]              # 依次构建基础镜像和长期容器镜像
 
 # 临时容器（用完即删，只挂载指定项目）
 aibox tmp [/path/to/project]          # 进入 shell，默认挂载当前目录
-aibox tmp cc [/path/to/project]       # 启动 Claude Code；cc 也可写作 claude
-aibox tmp codex [/path/to/project]    # 启动 Codex CLI
+aibox tmp cc [/path/to/project] [-- 参数...]     # 启动 Claude Code；cc 也可写作 claude
+aibox tmp codex [/path/to/project] [-- 参数...]  # 启动 Codex CLI
 aibox tmp list [-a]                   # 列出运行中的临时容器；-a 包含已停止；别名 ls
 aibox tmp enter [编号|项目名|容器名]  # 进入已有容器；无参数时交互选择
 aibox tmp stop <编号|项目名|容器名>   # 停止一个容器
@@ -421,7 +463,16 @@ aibox cu update                       # 升级 CuaDriver；restart 重载网关�
 
 新的临时容器使用 `aibox-<项目>-<时间>-<进程号>` 名称，并带 `com.simpletang.ai-sandbox.managed=true` label。管理命令只识别 `aibox-*`，不会再把其他 `ai-*` 容器纳入批量停止或清理。升级前遗留的 `ai-*` 容器请直接用 `container list`、`container stop` 和 `container delete` 处理。
 
-长期容器由独立的 `container machine` 命名空间管理，固定名称为 `aibox-dev`。`aibox tmp list/stop/clear` 只操作临时容器，不会停止或删除长期容器。`aibox`、`aibox cc`、`aibox codex` 会在长期容器不存在时用 `ai-sandbox-dev:latest` 创建它，已停止时自动启动它；`aibox start` 只启动并刷新机内的系统时区与代理服务，`restart` 会重启后做同样的刷新，只有 `aibox delete` 会删除持久系统盘。语言和自定义变量是会话环境，在 `aibox`、`aibox cc` / `codex` 或 `aibox exec` 启动的进程中生效；时区除设置会话 `TZ` 外，也会更新机内的 `/etc/localtime` 和 `/etc/timezone`。`aibox exec` 分配交互式 TTY。
+长期容器由独立的 `container machine` 命名空间管理，固定名称为 `aibox-dev`。`aibox tmp list/stop/clear` 只操作临时容器，不会停止或删除长期容器。`aibox`、`aibox cc`、`aibox codex` 会在长期容器不存在时用 `ai-sandbox-dev:latest` 创建它，已停止时自动启动它；`aibox start` 只启动并刷新机内的系统时区与代理服务，`restart` 会重启后做同样的刷新，只有 `aibox delete` 会删除持久系统盘。语言和自定义变量是会话环境，在 `aibox`、`aibox cc` / `codex` 或 `aibox exec` 启动的进程中生效；时区除设置会话 `TZ` 外，也会更新机内的 `/etc/localtime` 和 `/etc/timezone`。同一台长期容器可以同时开多个会话；配了代理时，新开会话不会重启代理服务，只有代理地址变了、服务没在运行、代理程序更新了，或者运行 `aibox start` / `restart` 时才重启。开启空闲自动停止后，长期容器也可能是自己停下的，见「运行期配置」。
+
+`--` 之后的参数原样交给 CLI，空格、引号、中文都保持原样，例如 `aibox cc -- --resume`、`aibox tmp cc ~/proj -- --model sonnet`。不写 `--` 却多给了参数时会报错并提示正确写法，不会去猜哪个参数是目录。
+
+`aibox exec` 适合包装脚本和自动化：命令在调用时的当前目录执行（须在宿主 Home 内，否则报错，不会换到别的目录执行；也可以用 `-C <目录>` 指定），跑完即返回并带回命令的退出码。stdin 和 stdout 都是终端时才分配 TTY，否则不分配；启动器自己的提示都写到 stderr，所以 stdout 可以直接接管道或重定向：
+
+```bash
+cd ~/proj && aibox exec git status --short | wc -l
+aibox exec -C ~/proj claude -p "总结一下最近的提交" > summary.txt
+```
 
 旧版命令的去向：`aibox dev ...` 已移除，原来的持久开发机就是现在的默认长期容器（`aibox dev` → `aibox`，`aibox dev start` → `aibox start`，依此类推）；原来顶层的一次性容器命令都移到了 `aibox tmp` 下，直接运行 `aibox list`、`ls`、`enter`、`clear` 或 `prune` 会报错并提示改用 `aibox tmp ...`；原来启动 container 服务的 `aibox start` 现在用于启动长期容器（服务未启动时一并启动）。
 
@@ -535,7 +586,7 @@ aibox tmp update codex     # 仅 Codex
 
 - 修改 `Dockerfile`、`network-lockdown.sh`、`LOCALE_GEN` 或 `~/.aibox/third_party/gost` 后运行 `aibox build`（依次构建基础镜像和长期容器镜像）；只用临时容器时 `aibox tmp build` 即可。
 - `aibox build` 不会替换已创建的长期容器：它继续使用自己的系统盘。要整体换用新镜像（例如修改了 `Dockerfile.dev`），先备份系统盘里需要保留的内容，再 `aibox delete` 并运行 `aibox` 重新创建。宿主 Home 中的文件不会随长期容器删除。
-- 每次启动长期容器时，启动器先把程序目录里的辅助脚本（`dev-profile.sh`、`dev-shell.sh`、`dev-configure.sh`、`dev-proxy-run.sh`、`dev-tools.sh`、`dev-cache-trim.sh`、`aibox-dev-proxy.service`、`aibox-dev-cache-trim.service`）复制到 `~/.aibox/machine/`，再以 root 从那里连同 `~/.aibox/third_party/gost` 同步进已有的长期容器，因此更新 aibox 或修改这些文件后无需重建，下次启动即生效；程序目录放在哪里都不影响。
+- 每次启动长期容器时，启动器先把程序目录里的辅助脚本（`dev-profile.sh`、`dev-shell.sh`、`dev-configure.sh`、`dev-proxy-run.sh`、`dev-tools.sh`、`dev-cache-trim.sh`、`dev-idle-stop.sh`、`aibox-dev-proxy.service`、`aibox-dev-cache-trim.service`、`aibox-dev-idle-stop.service`）复制到 `~/.aibox/machine/`，再以 root 从那里连同 `~/.aibox/third_party/gost` 同步进已有的长期容器，因此更新 aibox 或修改这些文件后无需重建，下次启动即生效；程序目录放在哪里都不影响。同时启动的几个会话会按顺序同步，不会互相干扰。
 - 修改 `~/.aibox/aibox.conf` 或宿主端 `ai-box` 后下次启动即可生效；普通 `entrypoint.sh` 修改也会通过快照对临时容器生效，但涉及镜像工具、用户或权限模型时仍须全量重建。
 
 本次引入强制代理防火墙后必须至少执行一次 `aibox build`：旧镜像没有 iptables、专用 gost 用户和 root 初始化入口，不能只靠运行时 entrypoint 快照升级。
@@ -550,6 +601,10 @@ aibox tmp update codex     # 仅 Codex
 | `aibox` 提示找不到长期容器镜像 | 运行 `aibox build`，它会依次构建基础镜像和长期容器镜像 |
 | `aibox tmp` 提示找不到镜像 | 运行 `aibox build`（或只构建基础镜像的 `aibox tmp build`） |
 | `aibox` 提示目录不在宿主 Home 内 | 长期容器只挂载宿主 Home；Home 外的目录改用 `aibox tmp /path` |
+| `aibox exec` 提示当前目录不在宿主 Home 内 | `aibox exec` 不会换到别的目录执行；先 `cd` 到 Home 内的目录，或用 `aibox exec -C <目录>` 指定 |
+| `aibox cc` 提示参数要写在 `--` 之后 | 交给 CLI 的参数写在 `--` 之后，例如 `aibox cc ~/proj -- --resume` |
+| 长期容器过一阵自己停了 | 开启了空闲自动停止（`AIBOX_DEV_IDLE_STOP`）；`aibox status` 显示设置和上次自动停止的时间，下次运行 `aibox` 会自动拉起。不想被停掉的后台程序不要放进 `AIBOX_DEV_IDLE_IGNORE` |
+| 开了空闲自动停止，长期容器却一直不停 | 机内还有会话或你的进程。机内运行 `sudo /usr/local/sbin/aibox-dev-idle-stop --check` 看是哪个进程；可以随长期容器一起停掉的后台程序，把它的命令行加进 `AIBOX_DEV_IDLE_IGNORE` |
 | `aibox` 报「是 macOS 宿主机上的启动器」或「不要用 sudo 或 root 运行」 | 在 Mac 的终端里以普通用户运行；不要在长期容器内部或用 `sudo` 运行 `aibox` |
 | 每次运行都提示程序目录里的 `aibox.conf` 已不再读取 | 新旧两处都有配置且内容不同；生效的是 `~/.aibox/aibox.conf`，把需要的设置合并过去后删除程序目录里的旧文件 |
 | 升级后启动时询问如何迁移旧数据 | 预期行为，只会出现一次：选择用长期容器的、临时容器的或合并；暂时不想处理就选「稍后再说」，之后运行 `aibox migrate` |
@@ -563,7 +618,7 @@ aibox tmp update codex     # 仅 Codex
 | 升级后 `java` / `mvn` 不见了 | 镜像不再内置 JDK / Maven，见「开发工具链」；已有长期容器里旧镜像带来的 `/opt/java`、`/opt/maven` 还在，但不再自动加入 `PATH` |
 | 长会话卡顿或被 OOM 终止 | 结束并恢复会话；临时容器调大 `aibox.conf` 的 `AIBOX_MEMORY`，长期容器用 `aibox set memory=...` 后 `aibox restart` |
 | `aibox` 报 `AIBOX_MEMORY` 或 `AIBOX_CPUS` 格式不对 | 内存写成带单位的 `8G` / `4096M`，CPU 写正整数；或重跑 `aibox setup` 重新生成 |
-| 同时开几个挂载大目录的容器后，Mac 卡顿、大量进程被杀甚至自动重启 | 宿主机为容器里缓存过的每个文件和目录都保留一个打开的句柄，整个 Mac 共用约 49 万个的上限，用满后系统进程会接连崩溃。在挂载的大目录里做 grep / find 等大范围遍历，每秒能缓存一两万个文件。长期容器里的 `aibox-dev-cache-trim` 服务每 2 秒检查一次，超过 5 万个就释放缓存（被释放的文件下次访问稍慢）；`sudo journalctl -u aibox-dev-cache-trim` 可以看到每次释放的记录。临时容器无法释放，句柄要到容器停止才归还：以整个家目录为工作目录时，Claude Code 一启动就会让单个容器占用十几万个句柄，启动器已为此改用空的工作目录（见「快速开始」）。临时容器尽量只挂载具体项目，不在其中遍历整个家目录，用完及时 `exit`，用 `aibox tmp list` 检查有没有遗留的容器 |
+| 同时开几个挂载大目录的容器后，Mac 卡顿、大量进程被杀甚至自动重启 | 宿主机为容器里缓存过的每个文件和目录都保留一个打开的句柄，整个 Mac 共用约 49 万个的上限，用满后系统进程会接连崩溃。在挂载的大目录里做 grep / find 等大范围遍历，每秒能缓存一两万个文件。长期容器里的 `aibox-dev-cache-trim` 服务每 2 秒检查一次，超过阈值就释放缓存（被释放的文件下次访问稍慢）；阈值默认取宿主 `kern.maxfiles` 的 1/10（限定在 1 万～5 万，`aibox status` 显示当前值），一台 Mac 上有多台长期容器时可以用 `AIBOX_CACHE_TRIM_THRESHOLD` 调低；`sudo journalctl -u aibox-dev-cache-trim` 可以看到每次释放的记录。临时容器无法释放，句柄要到容器停止才归还：以整个家目录为工作目录时，Claude Code 一启动就会让单个容器占用十几万个句柄，启动器已为此改用空的工作目录（见「快速开始」）。临时容器尽量只挂载具体项目，不在其中遍历整个家目录，用完及时 `exit`，用 `aibox tmp list` 检查有没有遗留的容器 |
 | 关闭终端或 SSH 断开后临时容器仍在运行 | 先登录再运行 `aibox tmp` 时，启动器会自动停掉容器。用 `ssh 主机 "aibox tmp ..."` 直接执行命令时断开，macOS 不会通知启动器，容器会留在后台：用 `aibox tmp list` 查看，`aibox tmp stop` 停止 |
 | 同名项目的 Claude 状态混合 | 使用不同的目录 basename |
 | 构建无法下载 APT/PyPI/npm 依赖 | 检查 builder 网络和 DNS；本地三方包不会替代这些在线依赖 |

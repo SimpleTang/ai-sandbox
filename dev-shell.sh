@@ -49,8 +49,10 @@ if [[ -n "${AIBOX_PROXY:-}" ]]; then
     aibox_export_default no_proxy "localhost,127.0.0.1,::1"
 fi
 # aibox cc / aibox codex: start the tool first, then stay in a login shell, like
-# the ephemeral containers do. Only the two known tools are accepted.
+# the ephemeral containers do. Only the two known tools are accepted. Arguments after
+# `--` arrive shell-quoted in AIBOX_DEV_LAUNCH_ARGS, for the same reason as AIBOX_DEV_EXEC.
 aibox_launch="${AIBOX_DEV_LAUNCH:-}"
+aibox_launch_args="${AIBOX_DEV_LAUNCH_ARGS:-}"
 case "$aibox_launch" in
     ""|claude|codex) ;;
     *)
@@ -67,7 +69,8 @@ fi
 # from the profile of whatever machine runs them. The launcher never sets it, and
 # AIBOX_ENV_VARS cannot, because the AIBOX_ prefix is reserved there.
 aibox_profile="${AIBOX_DEV_PROFILE:-/etc/profile.d/aibox-dev.sh}"
-unset AIBOX_PROXY AIBOX_DEV_CUSTOM_NAMES AIBOX_DEV_LAUNCH AIBOX_DEV_EXEC AIBOX_DEV_PROFILE
+unset AIBOX_PROXY AIBOX_DEV_CUSTOM_NAMES AIBOX_DEV_LAUNCH AIBOX_DEV_LAUNCH_ARGS AIBOX_DEV_EXEC \
+    AIBOX_DEV_PROFILE
 unset -f aibox_custom_has aibox_export_default
 export PATH="$AIBOX_DEV_FINAL_PATH"
 unset AIBOX_DEV_FINAL_PATH
@@ -83,7 +86,10 @@ if [[ -n "$aibox_launch" ]]; then
     # Login shells load the machine profile; this process is not one, so load it here.
     # shellcheck disable=SC1090
     [[ ! -r "$aibox_profile" ]] || source "$aibox_profile"
-    "$aibox_launch" || true
+    if [[ -n "$aibox_launch_args" ]]; then
+        eval "set -- $aibox_launch_args"
+    fi
+    "$aibox_launch" "$@" || true
 fi
-unset aibox_launch aibox_profile
+unset aibox_launch aibox_launch_args aibox_profile
 exec /bin/bash -l

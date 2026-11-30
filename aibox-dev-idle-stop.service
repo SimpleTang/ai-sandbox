@@ -1,0 +1,11 @@
+[Unit]
+Description=aibox: stop the persistent machine after it has been idle (AIBOX_DEV_IDLE_STOP)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/aibox-dev-idle-stop
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

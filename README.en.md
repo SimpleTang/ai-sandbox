@@ -282,7 +282,7 @@ host's `~/.aibox/` (mode `700`):
 | `aibox.conf` | Runtime configuration, written by `aibox setup` with mode `600` |
 | `third_party/` | Optional `gost` (see [Optional `third_party/` Components](#optional-third_party-components)) |
 | `versions.env` | CLI versions confirmed by `aibox tmp update` (see [Updates and Rebuilds](#updates-and-rebuilds)) |
-| `machine/` | Helper scripts staged before each persistent-container start; maintained by the launcher |
+| `machine/` | Helper scripts staged before each persistent-container start; maintained by the launcher. The idle-stop record `idle-stop.log` lives here too |
 | `clipboard/` | Copy of the clipboard watcher made by `aibox clip install` |
 | `cu/` | Mac app control: the gateway token and endpoint, and the always-allowed app list |
 | `.migrated`, `legacy/` | Completion marker and backups of the old login-state migration (see Authentication) |
@@ -314,6 +314,11 @@ AIBOX_TZ=""    # Follow the host, or an IANA name such as Asia/Shanghai
 AIBOX_LANG=""  # Follow the host, or a generated locale such as en_US.UTF-8
 AIBOX_MEMORY="" # Container memory such as 16G; empty means 8192M
 AIBOX_CPUS=""   # Container CPU count; empty leaves it to Apple container
+AIBOX_DEV_IDLE_STOP=""        # Stop the persistent container after this many idle minutes; empty or 0 = off, on = 30
+AIBOX_DEV_IDLE_IGNORE=(       # Background programs that do not count as use (command-line globs)
+)
+AIBOX_DEV_USER_SERVICES=""    # on: start the systemd user instance at machine boot (experimental)
+AIBOX_CACHE_TRIM_THRESHOLD="" # Persistent-container cache trim threshold; empty follows the Mac's kern.maxfiles
 AIBOX_ENV_VARS=( # Custom environment variables passed into the container
   'EXAMPLE_NAME=value with spaces'
 )
@@ -339,6 +344,10 @@ The exact precedence is:
 - `AIBOX_MEMORY`: non-empty environment value, non-empty file value, then `8192M`.
 - `AIBOX_CPUS`: non-empty environment value, non-empty file value, then Apple container's default
   (4 for temporary containers, half the host's cores for the persistent container).
+- `AIBOX_DEV_IDLE_STOP`, `AIBOX_DEV_USER_SERVICES`: non-empty environment value, non-empty file
+  value, then off.
+- `AIBOX_CACHE_TRIM_THRESHOLD`: non-empty environment value, non-empty file value, then 1/10 of
+  the Mac's `kern.maxfiles`, kept between 10,000 and 50,000.
 
 For a one-off override, use a non-empty value such as `AIBOX_TZ=UTC aibox`. A requested locale must
 already be listed in `LOCALE_GEN` in the Dockerfile; otherwise the container falls back to
@@ -357,6 +366,58 @@ When the resource settings take effect:
   demand, so a larger value does not reserve host memory up front.
 - Inside an Apple container VM, `nproc` reports one more CPU than requested (`--cpus 2` shows 3);
   that is Apple container's own behavior.
+
+### Persistent-container options
+
+These apply to the persistent container only. The launcher writes them to `/etc/aibox/` in the
+machine on every start, and `aibox status` shows the values in effect.
+
+**Idle stop** (`AIBOX_DEV_IDLE_STOP`, off by default): set it to `on` (30 minutes) or a number of
+minutes, and the persistent container stops itself once it has been idle that long, releasing its
+memory and host file handles. The next `aibox`, `aibox cc`, `aibox exec` and so on boots it again.
+The setup wizard can turn it on in the resources part of step 5. The rule is conservative; the
+machine is in use while any of these holds:
+
+- a session is open: anything entered through `container machine run` (`aibox`, `aibox cc` /
+  `codex`, `aibox exec`, `aibox update`), including an open but idle terminal;
+- you have a process in the machine: tmux, a `nohup` job, a background daemon, anything that keeps
+  running after the session ends;
+- a launcher synced less than the idle time ago.
+
+`AIBOX_DEV_IDLE_IGNORE` is a Bash array of shell glob patterns matched against each process's full
+command line (as `ps -o args` shows it); matching processes do not count as use. Use it for
+long-running programs that may stop along with the machine:
+
+```bash
+AIBOX_DEV_IDLE_IGNORE=(
+  '*/my-agent --daemon'
+)
+```
+
+Only the matching process itself is exempt; its children (for example a claude it started to do
+work) still count. Exempt programs stop with the machine and do not come back on the next boot
+unless the systemd user instance below manages them. System services you installed with
+`sudo systemctl` (databases and the like) are not considered and stop with the machine too. Each
+automatic stop leaves a line in `~/.aibox/machine/idle-stop.log`; inside the machine,
+`sudo journalctl -u aibox-dev-idle-stop` shows the service log.
+
+**systemd user instance** (`AIBOX_DEV_USER_SERVICES=on`, experimental): the launcher runs
+`loginctl enable-linger` for the machine user and adds a `user@.service` drop-in that sets
+`XDG_RUNTIME_DIR` (the image has no `pam_systemd`, without which the user instance fails), so your systemd user instance starts at boot and
+programs managed with `systemctl --user` start with the machine. Together with idle stop, a
+long-running program stopped along with the machine comes back on the next boot. The user instance
+itself does not count as use; whether the programs it manages count is still decided only by
+`AIBOX_DEV_IDLE_IGNORE`. Turning the option off does not stop managed services; run
+`sudo loginctl disable-linger "$USER"` in the machine when needed.
+
+**Cache trim threshold** (`AIBOX_CACHE_TRIM_THRESHOLD`): the persistent container releases its
+cached host files once they pass this number (see the file-handle row in Troubleshooting). The
+default is 1/10 of the Mac's `kern.maxfiles`, kept between 10,000 and 50,000: about 49,000 on a
+Mac with a limit of 491,520, about 18,000 on one with about 180,000. With several persistent
+containers on one Mac (for example one per macOS user), keep the sum of their thresholds plus room
+for bursts below the system-wide limit, and lower the value by hand if needed.
+
+### Custom environment variables
 
 `AIBOX_ENV_VARS` is read only from `aibox.conf`. It is a Bash array declared in that file, and each
 item is one complete `NAME=value` entry:
@@ -382,8 +443,8 @@ They are written briefly to a host-side temporary env file with mode `0600`. Tem
 mount it read-only and import it only after dropping to `node`; the persistent container passes it
 only to the ordinary user login process through `machine run --env-file`. The persistent container's
 root system-configuration step uses a separate file containing only the resolved `AIBOX_PROXY` and
-`AIBOX_TZ` values plus the login-state directory and the helper staging directory
-`~/.aibox/machine`, to sync helper scripts and refresh the proxy service and system timezone, so
+`AIBOX_TZ` values, the login-state directory, the helper staging directory `~/.aibox/machine` and
+the persistent-container options above, to sync helper scripts and refresh the proxy service and system timezone, so
 custom `PATH`, `LD_PRELOAD`, or `BASH_ENV` never reach it. Files are removed on normal exit and
 common termination signals, although a system crash or forced `SIGKILL` can leave one behind. Values
 remain visible to user processes. They are not exported into the host `ai-box` process environment,
@@ -520,6 +581,18 @@ with the new release, `aibox setup`, or `aibox migrate` detects this data:
 Completion is recorded in `~/.aibox/.migrated` and you are not asked again. Delete the backups once
 you have confirmed the new setup.
 
+The automatic check only looks at `creds/` in the current program directory. When the program has
+moved (for example from a git clone to Homebrew, or to a fresh clone elsewhere), run
+`aibox migrate --from <old program directory>` to copy `creds/claude`, `creds/codex`,
+`aibox.conf` and `third_party/gost` from there:
+
+- it only copies: the old directory is neither moved nor modified, so the old release keeps working
+  and you can roll back;
+- existing Claude / Codex state in `~/.aibox` is first moved to `<name>.before-migrate-<time>`;
+- an existing `~/.aibox/aibox.conf` is kept and the old one is saved as `aibox.conf.from-<time>`
+  for you to merge; an existing `gost` is not replaced;
+- it runs even when `.migrated` exists and updates it when done.
+
 The persistent container reads the same `aibox.conf`. The launcher refreshes the machine's system
 timezone and local proxy service from it, and injects timezone, locale, and `AIBOX_ENV_VARS`
 settings into each login session.
@@ -581,11 +654,11 @@ aibox setup --check           # report the state of each step without changing a
 
 # Persistent container (default; fixed name aibox-dev, not tied to one project)
 aibox [/path]                 # create/start and enter a shell in the directory (default: current); exit only closes this shell
-aibox cc [/path]              # enter and start Claude Code; "claude" is also accepted
-aibox codex [/path]           # enter and start Codex CLI
+aibox cc [/path] [-- args...]     # enter and start Claude Code; "claude" is also accepted; args after -- go to claude
+aibox codex [/path] [-- args...]  # enter and start Codex CLI
 aibox start                   # create/start and refresh the proxy without a shell
 aibox restart                 # restart and refresh the proxy service
-aibox exec <cmd> [args]       # run a command as the ordinary machine user
+aibox exec [-C dir] <cmd> [args]  # run a command as the ordinary machine user, in the current directory
 aibox update [cc|codex]       # check for newer CLIs inside the machine; update after confirmation
 aibox rollback cc|codex       # switch back to the version before the last update
 aibox version [cc|codex]      # show versions actually installed in the machine
@@ -594,12 +667,13 @@ aibox stop                    # keep the persistent system disk
 aibox logs [-f]
 aibox delete                  # confirm, then delete the persistent container and its system disk; alias: rm
 aibox migrate                 # migrate old login state and settings into ~/.aibox (also checked on first launch)
+aibox migrate --from <dir>    # copy creds/, aibox.conf etc. from an old install elsewhere, leaving it untouched
 aibox build [--no-cache]      # build the base image, then the persistent-container image
 
 # Temporary containers (removed on exit; only the selected project is mounted)
 aibox tmp [/path/to/project]
-aibox tmp cc [/path/to/project]     # "claude" is also accepted
-aibox tmp codex [/path/to/project]
+aibox tmp cc [/path/to/project] [-- args...]     # "claude" is also accepted
+aibox tmp codex [/path/to/project] [-- args...]
 aibox tmp list [-a]                 # running temporary containers; -a includes stopped ones; alias: ls
 aibox tmp enter [number|project|container]
 aibox tmp logs <number|project|container> [-f]
@@ -651,8 +725,27 @@ name `aibox-dev`. `aibox tmp list`, `stop`, and `clear` never manage it. `aibox`
 stopped. `aibox start` boots it and refreshes the machine's system timezone and local proxy without
 opening a shell, while `restart` reboots it and performs the same refresh. Locale and custom
 variables are session settings applied by `aibox`, `aibox cc` / `codex`, and `aibox exec`;
-timezone also updates `/etc/localtime` and `/etc/timezone`. `aibox exec` allocates an interactive
-TTY. Only `aibox delete` removes the persistent system disk.
+timezone also updates `/etc/localtime` and `/etc/timezone`. Only `aibox delete` removes the
+persistent system disk. Several sessions can share the persistent container; with a proxy
+configured, a new session does not restart the proxy service: it restarts only when the upstream
+changed, the service is not running, the proxy program was updated, or you run `aibox start` /
+`restart`. With idle stop turned on, the machine may also have stopped by itself (see Runtime
+configuration).
+
+Arguments after `--` go to the CLI verbatim, spaces, quotes and non-ASCII text included, for
+example `aibox cc -- --resume` or `aibox tmp cc ~/proj -- --model sonnet`. Extra arguments
+without `--` are rejected with a hint instead of guessing which one is the directory.
+
+`aibox exec` suits wrapper scripts and automation. The command runs in the current directory (it
+must be inside the host home, otherwise `aibox exec` fails instead of running somewhere else; `-C
+<dir>` picks another directory) and its exit code is returned. A TTY is allocated only when stdin
+and stdout are both terminals, and the launcher's own messages go to stderr, so stdout can be piped
+or redirected:
+
+```bash
+cd ~/proj && aibox exec git status --short | wc -l
+aibox exec -C ~/proj claude -p "summarize the recent commits" > summary.txt
+```
 
 Where the old commands went: `aibox dev ...` has been removed, and the old persistent development
 machine is now the default persistent container (`aibox dev` becomes `aibox`, `aibox dev start`
@@ -831,10 +924,12 @@ Rebuild and sync rules:
   not delete files in the mounted host home.
 - Every persistent-container start first copies the helper scripts (`dev-profile.sh`,
   `dev-shell.sh`, `dev-configure.sh`, `dev-proxy-run.sh`, `dev-tools.sh`, `dev-cache-trim.sh`,
-  `aibox-dev-proxy.service`, `aibox-dev-cache-trim.service`) from the program directory into `~/.aibox/machine/`, then, as root,
+  `dev-idle-stop.sh`, `aibox-dev-proxy.service`, `aibox-dev-cache-trim.service`,
+  `aibox-dev-idle-stop.service`) from the program directory into `~/.aibox/machine/`, then, as root,
   installs them from there, together with `~/.aibox/third_party/gost`, into the existing machine.
   Updating aibox or editing these files therefore takes effect on the next start without
-  recreating the machine, wherever the program directory is.
+  recreating the machine, wherever the program directory is. Sessions starting at the same time
+  sync one after another.
 - Changes to `~/.aibox/aibox.conf` and the symlinked `ai-box` launcher apply on the next invocation.
   Ordinary `entrypoint.sh` edits are mounted into temporary containers as a launch-time snapshot,
   but changes involving image tools, users, or privileges still require a full rebuild.
@@ -858,6 +953,10 @@ already-built image, so they can differ from that image until a successful rebui
 | `aibox` reports a missing persistent-container image | Run `aibox build`; it builds the base image and then the persistent-container image. |
 | `aibox tmp` reports a missing image | Run `aibox build` (or `aibox tmp build` for the base image only). |
 | `aibox` says the directory is outside the host home | The persistent container only mounts the host home; use `aibox tmp /path` for directories outside it. |
+| `aibox exec` says the current directory is outside the host home | `aibox exec` does not run commands somewhere else; `cd` into a directory in the home first, or pick one with `aibox exec -C <dir>`. |
+| `aibox cc` says arguments go after `--` | Put the CLI's arguments after `--`, for example `aibox cc ~/proj -- --resume`. |
+| The persistent container stopped by itself after a while | Idle stop (`AIBOX_DEV_IDLE_STOP`) is on; `aibox status` shows the setting and the last automatic stop, and the next `aibox` boots it again. Do not list background programs you want to keep running in `AIBOX_DEV_IDLE_IGNORE`. |
+| Idle stop is on, but the persistent container never stops | A session or one of your processes is still running. Run `sudo /usr/local/sbin/aibox-dev-idle-stop --check` in the machine to list them; add the command line of a background program that may stop with the machine to `AIBOX_DEV_IDLE_IGNORE`. |
 | `aibox` says it is a macOS host launcher, or not to run it with sudo or as root | Run it from a Mac terminal as your ordinary user; do not run `aibox` inside the persistent container or with `sudo`. |
 | Every run says the `aibox.conf` in the program directory is no longer read | Both locations have a configuration with different contents. `~/.aibox/aibox.conf` is the effective one; merge any settings you need into it and delete the old file. |
 | A launch after upgrading asks how to migrate old data | Expected, once: choose the persistent container's state, the temporary container's, or a merge. To decide later, postpone and run `aibox migrate` afterwards. |
@@ -871,7 +970,7 @@ already-built image, so they can differ from that image until a successful rebui
 | A long CLI session becomes slow or is killed | Check host memory pressure; containers request `8192M` by default. Raise `AIBOX_MEMORY` in `aibox.conf` for temporary containers, or run `aibox set memory=...` followed by `aibox restart` for the persistent container. Compact or restart long Claude sessions when appropriate. |
 | `aibox` says `AIBOX_MEMORY` or `AIBOX_CPUS` is malformed | Write memory with a unit (`8G`, `4096M`) and the CPU count as a positive integer, or rerun `aibox setup` to regenerate the file. |
 | `java` / `mvn` disappeared after upgrading | The image no longer includes a JDK or Maven; see [Development Toolchains](#development-toolchains). In an existing persistent container the `/opt/java` and `/opt/maven` from the old image are still there but no longer added to `PATH`. |
-| The Mac stalls, kills many processes or reboots after several containers worked on large mounts | The host keeps one open file handle for every file and directory a container has cached, and the whole Mac shares a limit of about 490,000; once it is full, system processes crash. A grep / find over a large mount caches 10,000–20,000 files per second. In the persistent container, the `aibox-dev-cache-trim` service checks every 2 seconds and releases the cache once it passes 50,000 files (released files are a little slower on their next access); `sudo journalctl -u aibox-dev-cache-trim` lists each release. Temporary containers cannot release it, so handles return only when the container stops: with the whole home as the working directory, Claude Code pinned 100,000+ handles per container at startup, which is why the launcher now uses an empty working directory there. In temporary containers, mount specific projects, do not walk the whole home, `exit` when done, and check `aibox tmp list` for leftovers. |
+| The Mac stalls, kills many processes or reboots after several containers worked on large mounts | The host keeps one open file handle for every file and directory a container has cached, and the whole Mac shares a limit of about 490,000; once it is full, system processes crash. A grep / find over a large mount caches 10,000–20,000 files per second. In the persistent container, the `aibox-dev-cache-trim` service checks every 2 seconds and releases the cache once it passes the threshold (released files are a little slower on their next access); the threshold defaults to 1/10 of the Mac's `kern.maxfiles` (between 10,000 and 50,000, shown by `aibox status`) and can be lowered with `AIBOX_CACHE_TRIM_THRESHOLD` when one Mac runs several persistent containers; `sudo journalctl -u aibox-dev-cache-trim` lists each release. Temporary containers cannot release it, so handles return only when the container stops: with the whole home as the working directory, Claude Code pinned 100,000+ handles per container at startup, which is why the launcher now uses an empty working directory there. In temporary containers, mount specific projects, do not walk the whole home, `exit` when done, and check `aibox tmp list` for leftovers. |
 | A temporary container keeps running after the terminal closed or SSH dropped | When you log in first and then run `aibox tmp`, the launcher stops its container. If you run it directly with `ssh host "aibox tmp ..."` and the connection drops, macOS does not notify the launcher and the container stays in the background: find it with `aibox tmp list` and stop it with `aibox tmp stop`. |
 | Two projects share Claude state | Give their mounted directories different basenames. |
 | Apple container's builder is stuck | Follow Apple container diagnostics; recreating the builder may discard builder state and should be a deliberate last resort. |

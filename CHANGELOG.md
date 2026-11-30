@@ -4,6 +4,35 @@
 
 `aibox --version` 显示当前安装的版本。
 
+## [0.4.4] - 2026-11-30
+
+长期容器更适合被脚本调用、多个会话并用:`aibox exec` 在当前目录执行、输出可直接用管道;`aibox cc|codex` 能把参数交给 CLI;新开会话不再打断其他会话的代理连接;可选空闲自动停止。
+
+English summary: `aibox exec` now runs in the current directory (it must be inside the home; `-C <dir>` picks another), keeps stdout clean and allocates a tty only on a terminal, so wrapper scripts can pipe its output and get the exit code back. `aibox cc|codex [/path] -- <args>` (and `aibox tmp cc|codex`) pass arguments to the CLI. Opening another session in the persistent container no longer restarts the proxy and cuts the other sessions' connections; concurrent launches now sync one at a time. The virtiofs cache-trim threshold follows the Mac's `kern.maxfiles` (1/10, between 10,000 and 50,000) or `AIBOX_CACHE_TRIM_THRESHOLD`. The persistent container can stop itself after `AIBOX_DEV_IDLE_STOP` idle minutes (off by default; any open session or user process keeps it running, `AIBOX_DEV_IDLE_IGNORE` exempts background programs by command line), and `AIBOX_DEV_USER_SERVICES=on` (experimental) starts the user's systemd instance at boot. `aibox migrate --from <old dir>` copies state from an old install in another directory without touching it.
+
+### 新增
+
+- `aibox exec -C <目录> <命令>`:指定在长期容器里执行命令的目录。
+- `aibox cc|codex [/path] [-- 参数...]`、`aibox tmp cc|codex [/path] [-- 参数...]`:`--` 之后的参数原样交给 claude / codex(空格、引号、中文都保持原样),例如 `aibox cc -- --resume`。不写 `--` 却多给了参数时报错并提示正确写法。
+- 长期容器空闲自动停止(默认关闭):`aibox.conf` 设 `AIBOX_DEV_IDLE_STOP=on`(30 分钟)或分钟数。长期容器里有会话,或者有你的进程(tmux、nohup 起的后台程序、常驻守护进程等)就不算空闲;`AIBOX_DEV_IDLE_IGNORE` 按命令行通配模式豁免不想让它挡住停止的后台程序。停止后下次运行 aibox 时自动拉起,`aibox status` 显示设置和上次自动停止的时间,记录在 `~/.aibox/machine/idle-stop.log`。安装向导第 5 步的资源一节可以开启。
+- `AIBOX_DEV_USER_SERVICES=on`(实验性):长期容器开机时启动你的 systemd 用户实例,用 `systemctl --user` 托管的程序随长期容器自动启动。镜像里没有 `pam_systemd`,启动器会给 `user@.service` 补一个设置 `XDG_RUNTIME_DIR` 的 drop-in,已有的长期容器无需重建。
+- `AIBOX_CACHE_TRIM_THRESHOLD`:长期容器 virtiofs 缓存释放阈值,`aibox status` 显示当前取值。
+- `aibox migrate --from <旧程序目录>`:程序换了位置(改用 brew、重新克隆到别处)时,从旧目录复制 `creds/`、`aibox.conf`、`third_party/gost`;源目录不改动,`~/.aibox` 里已有的 `aibox.conf` 不覆盖,旧配置另存在旁边。
+
+### 变化
+
+- `aibox exec` 的工作目录改为调用时的当前目录(以前是机内的默认目录);当前目录不在宿主 Home 内时报错,不再换到别的目录执行。
+- `aibox exec` 只在 stdin 和 stdout 都是终端时分配 tty,启动提示改走 stderr:管道、重定向拿到的只有命令自己的输出,不再混进 stderr 和行尾的 `\r`。
+- 长期容器配了代理时,新开会话不再重启代理服务;只有代理地址变了、服务没在运行、代理程序更新了,或者运行 `aibox start` / `aibox restart` 时才重启。
+- 同时启动的几个会话按顺序同步辅助脚本,不再并发安装、重启服务;`~/.aibox/machine/` 里内容没变的文件不再每次改写,另一个会话不会读到写了一半的文件。机内安装辅助脚本改为先装到旁边再替换,源文件读不出来时原来的那份保持不动,不会留下缺文件的长期容器。
+- 缓存释放阈值改为按宿主 `kern.maxfiles` 的 1/10 自动取值(限定在 1 万～5 万),句柄上限低的 Mac、或者一台 Mac 上有多台长期容器时更不容易占满整机文件表;491520 的机器上仍约 4.9 万。
+- `aibox tmp cc` 以家目录为挂载时自动加的 `--add-dir` 改为放在用户参数之后,不会吞掉提示词。
+
+### 升级须知
+
+- 已有的长期容器无需重建:升级后下次运行 `aibox` 时,新的辅助脚本和空闲停止服务自动同步进去。重新 `aibox build` 的镜像也自带这些服务。
+- 依赖 `aibox exec` 在机内默认目录执行的脚本,改为先 `cd` 到 Home 内的目录,或用 `-C` 指定。
+
 ## [0.4.3] - 2026-11-10
 
 修复:长期容器里 `aibox update` 可能把能用的 Claude Code 换成一个跑不起来的占位脚本。

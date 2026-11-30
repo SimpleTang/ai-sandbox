@@ -50,6 +50,24 @@ AIBOX_CPUS=""
 # 修改后运行 aibox cu restart 生效，正在运行的 Claude Code / Codex 需要重启。
 AIBOX_CU_PORT=""
 
+# ---- 长期容器（可选）----
+# 空闲自动停止：长期容器连续空闲这么多分钟后自动停止，释放内存和宿主机文件句柄；
+# 下次运行 aibox 时自动拉起。空值或 0 = 关闭（默认）；on = 30 分钟；正整数 = 分钟数。
+# 机内还有会话、或者还有你的进程（tmux、nohup 起的后台程序、常驻守护进程等）就不算空闲。
+AIBOX_DEV_IDLE_STOP=""
+# 判断空闲时不算数的后台程序。每项是一个 shell 通配模式，与进程的完整命令行比较，例如
+# '*/my-agent --daemon'。匹配上的程序会随长期容器一起停止；只豁免它自己，它拉起的
+# 子进程照常算在用。
+AIBOX_DEV_IDLE_IGNORE=(
+)
+# systemd 用户实例（实验性）：on = 长期容器开机时启动你的 systemd 用户实例，用
+# systemctl --user 托管的程序随长期容器自动启动（例如被空闲停止停掉后，下次拉起时自动恢复）。
+# 改回空值不会自动关闭，需要时在长期容器里运行 sudo loginctl disable-linger "$USER"。
+AIBOX_DEV_USER_SERVICES=""
+# virtiofs 缓存释放阈值（缓存的文件个数）。空值 = 按宿主 kern.maxfiles 的 1/10 自动取值，
+# 限定在 10000～50000 之间。同一台 Mac 上有多台长期容器（例如多个用户各开一台）时可以调低。
+AIBOX_CACHE_TRIM_THRESHOLD=""
+
 # ---- 自定义容器环境变量（可选）----
 # 每项必须是完整的 NAME=value，名称须匹配 [A-Za-z_][A-Za-z0-9_]*。
 # AIBOX_* 是 ai-box 内部保留名称，不能在此设置。
