@@ -439,6 +439,18 @@ run_fixture_command() (
     "$FIXTURE/ai-box" "$@"
 )
 
+# A UTF-8 locale for the quoting tests: macOS Bash 3.2 writes part of a multibyte character
+# raw in printf %q output under one, which is not valid UTF-8 (container rejects such an
+# env-file). Empty when the system has none; the ASCII check below still applies.
+UTF8_LOCALE="$(locale -a 2>/dev/null | grep -i -m 1 -E '^en_US\.utf-?8$' || true)"
+[ -n "$UTF8_LOCALE" ] || UTF8_LOCALE="$(locale -a 2>/dev/null | grep -i -m 1 -E '^C\.utf-?8$' || true)"
+# Fails when the text has a byte outside printable ASCII.
+assert_ascii() {
+    if printf '%s' "$1" | LC_ALL=C grep -q '[^ -~]'; then
+        fail "$2"
+    fi
+}
+
 # The environment the root sync step got on its most recent run (from STUB_ENV_LOG).
 last_root_env() {
     awk '
@@ -549,10 +561,11 @@ STUB
 chmod +x "$TMP_LAUNCH_BIN/claude"
 TMP_LAUNCH_MARK="$TMP_ROOT/tmp-launch.mark"
 reset_stub_files
-run_fixture_command tmp cc "$PROJECT" -- --resume 'a b' '你好 "x"' "it's" \
+LC_ALL="${UTF8_LOCALE:-C}" run_fixture_command tmp cc "$PROJECT" -- --resume 'a b' '你好 "x"' "it's" \
     > "$TMP_ROOT/tmp-cc-args.output" 2>&1 || fail "aibox tmp cc with CLI arguments failed"
 assert_arg_pair -w '/workspace/project'
 tmp_launch_line="$(arg_value_after -c)" || fail "aibox tmp cc -- did not run a bash -c command line"
+assert_ascii "$tmp_launch_line" "aibox tmp cc -- put raw non-ASCII bytes on the command line under ${UTF8_LOCALE:-C}"
 case "$tmp_launch_line" in
     claude\ *'; exec bash') ;;
     *) fail "aibox tmp cc -- built an unexpected command line: $tmp_launch_line" ;;
@@ -1215,6 +1228,18 @@ AIBOX_DEV_EXEC="$dev_exec_value" /bin/bash "$ROOT/dev-shell.sh" > "$TMP_ROOT/dev
 [ "$(cat "$TMP_ROOT/dev-exec.result")" = "two words|it's|你好 \"x\"|" ] \
     || fail "dev exec did not preserve arguments with spaces, quotes and non-ASCII text"
 
+# The same under a UTF-8 locale: the env-file must stay pure ASCII and decode to the same bytes.
+reset_stub_files
+(cd "$DEV_EXEC_DIR" && LC_ALL="${UTF8_LOCALE:-C}" run_fixture_command exec printf '%s|' '中文 a' "it's") \
+    > "$TMP_ROOT/dev-exec-utf8.output" 2>&1 || fail "dev exec under a UTF-8 locale failed"
+dev_exec_utf8="$(sed -n 's/^AIBOX_DEV_EXEC=//p' "$STUB_ENV_COPY")"
+[ -n "$dev_exec_utf8" ] || fail "dev exec under a UTF-8 locale did not pass its command through the env-file"
+assert_ascii "$dev_exec_utf8" "dev exec wrote raw non-ASCII bytes to the env-file under ${UTF8_LOCALE:-C}"
+AIBOX_DEV_EXEC="$dev_exec_utf8" /bin/bash "$ROOT/dev-shell.sh" > "$TMP_ROOT/dev-exec-utf8.result" 2>&1 \
+    || fail "the machine wrapper could not run the exec command quoted under a UTF-8 locale"
+[ "$(cat "$TMP_ROOT/dev-exec-utf8.result")" = "中文 a|it's|" ] \
+    || fail "dev exec under a UTF-8 locale did not preserve non-ASCII arguments"
+
 # The machine sees only the home. exec refuses a directory outside it instead of running
 # the command somewhere else; -C picks the directory explicitly.
 reset_stub_files
@@ -1240,13 +1265,14 @@ fi
 # aibox cc -- <args>: the arguments reach the CLI verbatim (restored by the machine
 # wrapper below). Without -- the extra arguments are rejected with a hint.
 reset_stub_files
-(cd "$DEV_EXEC_DIR" && run_fixture_command cc -- --resume 'a b' '你好 "x"' "it's") \
+(cd "$DEV_EXEC_DIR" && LC_ALL="${UTF8_LOCALE:-C}" run_fixture_command cc -- --resume 'a b' '你好 "x"' "it's") \
     > "$TMP_ROOT/dev-cc-args.output" 2>&1 || fail "aibox cc with CLI arguments failed"
 assert_file_contains "$STUB_CALLS" "--workdir $DEV_EXEC_DIR_REAL /usr/local/bin/aibox-dev-shell" \
     "aibox cc -- did not start in the current directory"
 assert_file_has_line "$STUB_ENV_COPY" 'AIBOX_DEV_LAUNCH=claude' "aibox cc -- did not launch claude"
 dev_launch_args="$(sed -n 's/^AIBOX_DEV_LAUNCH_ARGS=//p' "$STUB_ENV_COPY")"
 [ -n "$dev_launch_args" ] || fail "aibox cc -- did not pass its arguments through the env-file"
+assert_ascii "$dev_launch_args" "aibox cc -- wrote raw non-ASCII bytes to the env-file under ${UTF8_LOCALE:-C}"
 assert_file_omits "$STUB_CALLS" 'a b' "aibox cc -- passed its arguments on the machine run command line"
 for bad_launch in "--resume" "$DEV_EXEC_DIR extra"; do
     # shellcheck disable=SC2086 # the second case is two words on purpose

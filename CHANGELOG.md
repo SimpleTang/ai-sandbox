@@ -4,6 +4,20 @@
 
 `aibox --version` 显示当前安装的版本。
 
+## [0.4.5] - 2026-11-30
+
+修复:在 UTF-8 环境下(macOS 终端的默认设置)给 `aibox exec`、`aibox cc|codex -- …`、`aibox tmp cc|codex -- …` 传中文等非 ASCII 参数时失败。
+
+English summary: Under a UTF-8 locale (the macOS Terminal default), passing non-ASCII arguments such as Chinese text to `aibox exec`, `aibox cc|codex -- …` or `aibox tmp cc|codex -- …` failed: macOS's Bash 3.2 writes part of a multibyte character raw in `printf %q` output, which is not valid UTF-8, so Apple container rejected the persistent container's env-file ("env file … contains invalid utf8 bytes") and the temporary container's command line could be mangled. The arguments are now quoted under the C locale, which escapes every non-ASCII byte as `$'\ooo'`; the container's shell restores the original bytes.
+
+### 修复
+
+- macOS 自带的 Bash 3.2 在 UTF-8 locale 下执行 `printf %q`,会把多字节字符的前几个字节原样输出、其余转义,结果不是合法 UTF-8:长期容器报 `env file … contains invalid utf8 bytes` 拒绝执行,临时容器的命令行也可能被转坏。现在转义固定在 C locale 下生成,非 ASCII 字节一律写成 `$'\ooo'`,在容器里还原成原字节。0.4.4 及之前的 `aibox exec` 同样受影响。
+
+### 升级须知
+
+- 无需额外操作。为绕过这个问题在包装脚本里加的 `LC_ALL=C`(例如 `env LC_ALL=C aibox exec …`)可以去掉。
+
 ## [0.4.4] - 2026-11-30
 
 长期容器更适合被脚本调用、多个会话并用:`aibox exec` 在当前目录执行、输出可直接用管道;`aibox cc|codex` 能把参数交给 CLI;新开会话不再打断其他会话的代理连接;可选空闲自动停止。

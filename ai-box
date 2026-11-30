@@ -58,7 +58,7 @@
 set -euo pipefail
 
 # aibox 自身的版本。发版时与 CHANGELOG.md 的条目和 git tag(v<版本>)保持一致。
-AIBOX_VERSION="0.4.4"
+AIBOX_VERSION="0.4.5"
 
 IMAGE="ai-sandbox:latest"
 DEV_IMAGE="ai-sandbox-dev:latest"
@@ -1171,6 +1171,17 @@ aibox_dev_workdir() {
     AIBOX_DEV_WORKDIR="$home"
 }
 
+# 把参数按 shell 语法转义成一行(每个参数后跟一个空格),供机内或容器里的 bash eval 还原。
+# 固定在 C locale 下生成:macOS 自带的 Bash 3.2 在 UTF-8 locale 下,会把中文等多字节字符的
+# 前几个字节原样输出、其余转义,拼出来的不是合法 UTF-8,container 拒收这样的 env-file
+# (env file contains invalid utf8 bytes)。C locale 下非 ASCII 字节一律写成 $'\ooo',
+# 结果是纯 ASCII,Bash 5 照样还原成原字节。用子 shell,不影响调用方的 locale。
+aibox_shell_quote() (
+    LC_ALL=C
+    export LC_ALL
+    printf '%q ' "$@"
+)
+
 # cc / codex 之后的参数:[目录] [-- <交给 CLI 的参数...>]。不猜「哪个参数是目录」,
 # 交给 CLI 的参数一律写在 -- 之后。结果放在 AIBOX_LAUNCH_DIR 和数组 AIBOX_LAUNCH_ARGS。
 # 用法:aibox_parse_launch_args <命令前缀,如 "aibox cc"> [参数...];用法错误时返回 2。
@@ -2116,13 +2127,13 @@ if [[ -n "$AIBOX_DEV_ACTION" ]]; then
             printf 'AIBOX_DEV_LAUNCH=%s\n' "$AIBOX_DEV_LAUNCH"
             # -- 之后交给 CLI 的参数,与 exec 一样转义成单行
             if (( ${#AIBOX_LAUNCH_ARGS[@]} > 0 )); then
-                printf 'AIBOX_DEV_LAUNCH_ARGS=%s\n' "$(printf '%q ' "${AIBOX_LAUNCH_ARGS[@]}")"
+                printf 'AIBOX_DEV_LAUNCH_ARGS=%s\n' "$(aibox_shell_quote "${AIBOX_LAUNCH_ARGS[@]}")"
             fi
         fi
         # aibox exec:同理,命令及参数按 shell 语法转义成单行,由 aibox-dev-shell 还原,
-        # 参数里的空格、引号才能原样到达(%q 在 Bash 3.2 与机内 Bash 5 之间通用)。
+        # 参数里的空格、引号、中文才能原样到达(转义规则见 aibox_shell_quote)。
         if [[ "$AIBOX_DEV_ACTION" == "exec" ]]; then
-            printf 'AIBOX_DEV_EXEC=%s\n' "$(printf '%q ' "${AIBOX_DEV_COMMAND[@]}")"
+            printf 'AIBOX_DEV_EXEC=%s\n' "$(aibox_shell_quote "${AIBOX_DEV_COMMAND[@]}")"
         fi
         # 剪贴板图片桥接:开发机用 --home-mount rw 挂了宿主 Home,路径与 macOS 侧完全
         # 一致,原样传进去即可。没装宿主机侧就不传,垫片自会报告「没有图」。
@@ -2542,7 +2553,8 @@ fi
 if [[ -n "$LAUNCH" ]]; then
     LAUNCH_LINE="$LAUNCH"
     if (( ${#AIBOX_LAUNCH_ARGS[@]} > 0 )); then
-        LAUNCH_LINE="$LAUNCH_LINE$(printf ' %q' "${AIBOX_LAUNCH_ARGS[@]}")"
+        LAUNCH_QUOTED="$(aibox_shell_quote "${AIBOX_LAUNCH_ARGS[@]}")"
+        LAUNCH_LINE="$LAUNCH_LINE ${LAUNCH_QUOTED% }"
     fi
     CMD=(bash -c "$LAUNCH_LINE$LAUNCH_SUFFIX; exec bash")
 else
